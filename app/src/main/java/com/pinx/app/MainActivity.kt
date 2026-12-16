@@ -6,9 +6,11 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
-import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -21,17 +23,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.launch
+import java.io.IOException
 import coil.compose.AsyncImage
 
 private val Bg=Color(0xFF101010)
 private val SurfaceDark=Color(0xFF1C1C1E)
 private val Accent=Color(0xFFE60023)
 private val Muted=Color(0xFF9B9B9B)
+
 data class Pin(val id:Int,val title:String,val creator:String,val image:String,val height:Int,val tags:List<String>)
 
 private val samplePins=listOf(
@@ -52,23 +61,45 @@ class MainActivity:ComponentActivity(){
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PinXApp(){
+ val context=LocalContext.current
+ val scope= rememberCoroutineScope()
  var query by remember{mutableStateOf("")}
  var activeQuery by remember{mutableStateOf("")}
  var selectedTab by remember{mutableStateOf("Home")}
  var selectedPin by remember{mutableStateOf<Pin?>(null)}
- val savedIds=remember{mutableStateListOf<Int>()}
- val history=remember{mutableStateListOf<String>()}
  val keyboard=LocalSoftwareKeyboardController.current
- val visiblePins=remember(activeQuery,selectedTab,savedIds.size){
+ val prefsFlow=remember(context){context.pinxStore.data.catch{error->if(error is IOException)emit(emptyPreferences())else throw error}}
+ val prefs by prefsFlow.collectAsState(initial=emptyPreferences())
+ val savedIds=prefs.savedPinIds()
+ val history=prefs.searchHistory()
+
+ fun runSearch(term:String){
+  val clean=term.trim()
+  if(clean.isNotBlank()){
+   query=clean
+   activeQuery=clean
+   selectedTab="Home"
+   scope.launch{saveSearch(context,clean)}
+  }
+ }
+ fun toggleSaved(pin:Pin){
+  scope.launch{savePinState(context,pin.id,pin.id !in savedIds)}
+ }
+
+ val visiblePins=remember(activeQuery,selectedTab,savedIds){
   when(selectedTab){
-   "Saved"->samplePins.filter{savedIds.contains(it.id)}
+   "Saved"->samplePins.filter{it.id in savedIds}
    else->if(activeQuery.isBlank())samplePins else{
-    val q=activeQuery.lowercase()
-    val matched=samplePins.filter{p->p.title.lowercase().contains(q)||p.tags.any{it.contains(q)}||q.split(" ").any{w->w.length>2&&(p.title.lowercase().contains(w)||p.tags.any{it.contains(w)})}}
-    if(matched.isNotEmpty())matched else samplePins.mapIndexed{i,p->p.copy(id=p.id+100,title=activeQuery+" • inspiration "+(i+1),tags=listOf(q))}
+    val words=activeQuery.lowercase().split(Regex("\\s+")).filter{it.length>2}
+    val matched=samplePins.filter{p->
+     val text=(p.title+" "+p.tags.joinToString(" ")).lowercase()
+     words.any{text.contains(it)}
+    }
+    if(matched.isNotEmpty())matched else emptyList()
    }
   }
  }
+
  MaterialTheme(colorScheme=darkColorScheme(background=Bg,surface=SurfaceDark,primary=Accent,onBackground=Color.White,onSurface=Color.White)){
   Scaffold(containerColor=Bg,topBar={
    Column(Modifier.fillMaxWidth().background(Bg).padding(horizontal=16.dp,vertical=10.dp)){
@@ -79,9 +110,21 @@ fun PinXApp(){
      IconButton(onClick={selectedTab="Profile"}){Icon(Icons.Default.AccountCircle,contentDescription="Profile",tint=Color.White)}
     }
     Spacer(Modifier.height(8.dp))
-    OutlinedTextField(value=query,onValueChange={query=it},modifier=Modifier.fillMaxWidth(),placeholder={Text("Search ideas, art, GIFs...",color=Muted)},leadingIcon={Icon(Icons.Default.Search,contentDescription=null,tint=Muted)},trailingIcon={if(query.isNotEmpty())IconButton(onClick={query=""}){Icon(Icons.Default.Close,contentDescription="Clear",tint=Muted)}},singleLine=true,shape=RoundedCornerShape(16.dp),colors=OutlinedTextFieldDefaults.colors(focusedContainerColor=SurfaceDark,unfocusedContainerColor=SurfaceDark,focusedBorderColor=Accent,unfocusedBorderColor=SurfaceDark,focusedTextColor=Color.White,unfocusedTextColor=Color.White),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={
-     if(query.isNotBlank()){activeQuery=query.trim();if(!history.contains(activeQuery))history.add(0,activeQuery);selectedTab="Home"};keyboard?.hide()
-    }))
+    OutlinedTextField(value=query,onValueChange={query=it},modifier=Modifier.fillMaxWidth(),placeholder={Text("Search ideas, art, GIFs...",color=Muted)},leadingIcon={Icon(Icons.Default.Search,contentDescription=null,tint=Muted)},trailingIcon={if(query.isNotEmpty())IconButton(onClick={query=""}){Icon(Icons.Default.Close,contentDescription="Clear",tint=Muted)}},singleLine=true,shape=RoundedCornerShape(16.dp),colors=OutlinedTextFieldDefaults.colors(focusedContainerColor=SurfaceDark,unfocusedContainerColor=SurfaceDark,focusedBorderColor=Accent,unfocusedBorderColor=SurfaceDark,focusedTextColor=Color.White,unfocusedTextColor=Color.White),keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={runSearch(query);keyboard?.hide()}))
+    if(history.isNotEmpty()&&query.isBlank()){
+     Spacer(Modifier.height(7.dp))
+     LazyRow(horizontalArrangement=Arrangement.spacedBy(7.dp),contentPadding=PaddingValues(end=4.dp)){
+      items(history.take(8)){term->
+       Surface(color=SurfaceDark,shape=RoundedCornerShape(30.dp),modifier=Modifier.clickable{runSearch(term)}){
+        Row(Modifier.padding(horizontal=11.dp,vertical=7.dp),verticalAlignment=Alignment.CenterVertically){
+         Icon(Icons.Default.History,contentDescription=null,tint=Muted,modifier=Modifier.size(14.dp))
+         Spacer(Modifier.width(5.dp))
+         Text(term,color=Color.White,fontSize=11.sp,maxLines=1)
+        }
+       }
+      }
+     }
+    }
    }
   },bottomBar={
    NavigationBar(containerColor=Color(0xFF181818),contentColor=Color.White){
@@ -91,16 +134,17 @@ fun PinXApp(){
    }
   }){padding->
    when(selectedTab){
-    "Profile"->ProfileScreen(savedIds.size,history.size)
-    "Explore"->ExploreScreen{topic->query=topic;activeQuery=topic;if(!history.contains(topic))history.add(0,topic);selectedTab="Home"}
+    "Profile"->ProfileScreen(savedIds.size,history.size,{scope.launch{clearSearchHistory(context)}})
+    "Explore"->ExploreScreen(::runSearch)
     else->Column(Modifier.fillMaxSize().padding(padding)){
      if(activeQuery.isNotBlank()&&selectedTab=="Home")Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
-      Text("Results for "+activeQuery,color=Color.White,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
+      Text("Demo matches for “"+activeQuery+"”",color=Color.White,fontWeight=FontWeight.SemiBold,modifier=Modifier.weight(1f))
       TextButton(onClick={activeQuery="";query=""}){Text("Clear",color=Accent)}
      }
-     if(selectedTab=="Saved"&&visiblePins.isEmpty())Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){Text("Your saved pins will appear here.",color=Muted)}
+     if(selectedTab=="Saved"&&visiblePins.isEmpty())Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){Text("No saved pins yet. Tap the bookmark icon on a pin.",color=Muted)}
+     else if(selectedTab=="Home"&&activeQuery.isNotBlank()&&visiblePins.isEmpty())Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){Text("No demo pins match this search yet. Live image search is the next integration step.",color=Muted)}
      else LazyVerticalStaggeredGrid(columns=StaggeredGridCells.Fixed(2),modifier=Modifier.fillMaxSize(),contentPadding=PaddingValues(start=10.dp,end=10.dp,top=6.dp,bottom=14.dp),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalItemSpacing=12.dp){
-      items(visiblePins,key={it.id}){pin->PinCard(pin,savedIds.contains(pin.id),{if(savedIds.contains(pin.id))savedIds.remove(pin.id)else savedIds.add(pin.id)},{selectedPin=pin})}
+      staggeredItems(visiblePins,key={it.id}){pin->PinCard(pin,pin.id in savedIds,{toggleSaved(pin)},{selectedPin=pin})}
      }
     }
    }
@@ -108,7 +152,7 @@ fun PinXApp(){
   selectedPin?.let{pin->
    AlertDialog(onDismissRequest={selectedPin=null},containerColor=SurfaceDark,title={Text(pin.title,color=Color.White)},text={
     Column{AsyncImage(pin.image,contentDescription=pin.title,modifier=Modifier.fillMaxWidth().height(250.dp).clip(RoundedCornerShape(14.dp)),contentScale=ContentScale.Crop);Spacer(Modifier.height(8.dp));Text("Saved from "+pin.creator,color=Muted)}
-   },confirmButton={TextButton(onClick={if(savedIds.contains(pin.id))savedIds.remove(pin.id)else savedIds.add(pin.id)}){Text(if(savedIds.contains(pin.id))"Saved" else "Save pin",color=Accent)}},dismissButton={TextButton(onClick={selectedPin=null}){Text("Close",color=Color.White)}})
+   },confirmButton={TextButton(onClick={toggleSaved(pin)}){Text(if(pin.id in savedIds)"Remove saved" else "Save pin",color=Accent)}},dismissButton={TextButton(onClick={selectedPin=null}){Text("Close",color=Color.White)}})
   }
  }
 }
@@ -142,17 +186,18 @@ private fun ExploreScreen(onTopic:(String)->Unit){
 }
 
 @Composable
-private fun ProfileScreen(savedCount:Int,searches:Int){
+private fun ProfileScreen(savedCount:Int,searches:Int,onClearHistory:()->Unit){
  Column(Modifier.fillMaxSize().padding(24.dp),horizontalAlignment=Alignment.CenterHorizontally){
   Spacer(Modifier.height(32.dp));Icon(Icons.Default.AccountCircle,contentDescription=null,tint=Muted,modifier=Modifier.size(82.dp));Spacer(Modifier.height(12.dp))
   Text("Your PINX profile",color=Color.White,fontSize=22.sp,fontWeight=FontWeight.Bold)
   Text("Your inspiration, all in one place.",color=Muted,modifier=Modifier.padding(top=6.dp))
   Spacer(Modifier.height(28.dp))
   Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){ProfileStat("Saved pins",savedCount.toString(),Modifier.weight(1f));ProfileStat("Searches",searches.toString(),Modifier.weight(1f))}
-  Spacer(Modifier.height(22.dp));Text("PINX • Early build 0.1.0",color=Muted,fontSize=12.sp)
+  Spacer(Modifier.height(14.dp))
+  if(searches>0)TextButton(onClick=onClearHistory){Text("Clear search history",color=Accent)}
+  Spacer(Modifier.height(12.dp));Text("PINX • Early build 0.2.0",color=Muted,fontSize=12.sp)
  }
 }
-
 @Composable
 private fun ProfileStat(label:String,value:String,modifier:Modifier=Modifier){
  Surface(color=SurfaceDark,shape=RoundedCornerShape(16.dp),modifier=modifier){

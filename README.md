@@ -2,15 +2,13 @@
 
 Native Android inspiration feed built with Kotlin and Jetpack Compose.
 
-## Current build: 0.1.0
-- Dark Pinterest-inspired interface and two-column staggered grid
-- Search that updates the Home feed using demo pin metadata
-- Explore topic shortcuts
-- Save/unsave pins and Saved tab
-- Pin detail dialog and basic profile stats
-
-## Stack
-Kotlin 2.0.21, Android Gradle Plugin 8.7.3, Jetpack Compose Material 3, Coil.
+## Current build: 0.2.0
+- Dark Pinterest-inspired UI with a two-column staggered pin grid
+- Search and Explore topic shortcuts
+- Persistent saved pins using Preferences DataStore
+- Persistent recent search history (up to 20 terms), shown as tappable chips
+- Saved and Profile tabs
+- Pin detail dialog
 
 ## Build
 Requires JDK 17 and Android SDK 35.
@@ -21,11 +19,11 @@ gradle assembleDebug
 
 APK: `app/build/outputs/apk/debug/app-debug.apk`
 
-## Roadmap
-1. Room persistence for bookmarks and search history
-2. Real image/GIF search provider integration
-3. Short-video pins with autoplay while visible
-4. Personalized ranking and related pins
-5. Account, settings and moderation controls
+## Current limitation
+Search currently filters bundled demo metadata only. It does not yet call a live image/GIF/video provider. Search terms with no demo matches show an honest empty state rather than fabricated search results.
 
-Live search providers and video feeds are not wired yet; current content is demo data.
+## Next milestones
+1. Connect a real image/GIF provider with user-supplied API credentials
+2. Add short-video pins and visible-item autoplay
+3. Add pagination, related-pin ranking and pull-to-refresh
+4. Add media moderation and 18+ access controls where applicable
