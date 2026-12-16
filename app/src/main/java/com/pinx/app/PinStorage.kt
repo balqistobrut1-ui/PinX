@@ -10,7 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.catch
 import java.io.IOException
 
-private val Context.pinxStore by preferencesDataStore(name = "pinx_settings")
+val Context.pinxStore by preferencesDataStore(name = "pinx_settings")
 private val SAVED_PIN_IDS = stringSetPreferencesKey("saved_pin_ids")
 private val SEARCH_HISTORY = stringPreferencesKey("search_history")
 
