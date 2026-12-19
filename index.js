@@ -20,7 +20,7 @@ const path = require('path')
 
 const execFileP = promisify(execFile)
 
-const PHONE = 'ISI_NOMOR_WA_KAMU' // ganti dengan nomor WhatsApp format 62xxx tanpa +
+const PHONE = '6289518464761' // ganti dengan nomor WhatsApp format 62xxx tanpa +
 const PREFIXES = ['.', '!']
 const PACK_NAME = '‎ '
 const PACK_AUTHOR = '‎ '
