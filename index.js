@@ -49,6 +49,7 @@ const MENU_TEXT = `╔═══════════════════�
 │ Audio/VN masuk ›  otomatis tersimpan per pengguna
 │ .la           ›  daftar audio tersimpan milik sendiri
 │ .la 1         ›  kirim audio nomor 1
+│ .lah 1        ›  hapus audio nomor 1
 │ .a (reply)    ›  reply stiker bersuara → ambil audionya (MP3)
 │ .sj (reply)   ›  stiker bersuara → stiker biasa
 │
@@ -647,6 +648,24 @@ async function handleAudioList(sock, m, from, text) {
     return `${i + 1}. ${f.name.replace(/^audio-/, '').replace(/\.ogg$/, '')} · ${d}`
   })
   return reply('🎵 AUDIO TERSIMPAN (terbaru nomor 1)\n' + lines.join('\n') + '\n\nKetik .la nomor untuk mengirim audio.')
+}
+
+async function handleAudioDelete(sock, m, from, text) {
+  const reply = (message) => sock.sendMessage(from, { text: message }, { quoted: m })
+  const files = savedAudioFiles(m)
+  if (!files.length) return reply('Belum ada audio tersimpan.')
+  const arg = text.trim().split(/\\s+/)[1]
+  if (arg === undefined || !/^\\d+$/.test(arg) || Number(arg) < 1 || Number(arg) > files.length) {
+    return reply('Nomor audio tidak valid. Ketik .la untuk melihat daftar, lalu .lah nomor untuk menghapus.')
+  }
+  const selected = files[Number(arg) - 1]
+  try {
+    fs.unlinkSync(selected.file)
+    return reply(`🗑️ Audio nomor ${arg} berhasil dihapus. Sisa ${files.length - 1} audio.\\nKetik .la untuk melihat daftar terbaru.`)
+  } catch (err) {
+    console.error('.lah gagal:', err)
+    return reply('❌ Gagal menghapus audio. Coba lagi.')
+  }
 }
 
 async function mediaDuration(file) {
@@ -1413,6 +1432,8 @@ async function start() {
       await handleSa(sock, m, from, msg)
     } else if (cmd === 'la') {
       await handleAudioList(sock, m, from, text)
+    } else if (cmd === 'lah') {
+      await handleAudioDelete(sock, m, from, text)
     } else if (cmd === 'a') {
       await handleStickerAudio(sock, m, from, msg)
     } else if (cmd === 'sj') {
