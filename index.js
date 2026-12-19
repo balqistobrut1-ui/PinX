@@ -50,6 +50,7 @@ const MENU_TEXT = `╔═══════════════════�
 │ .la           ›  daftar audio tersimpan milik sendiri
 │ .la 1         ›  kirim audio nomor 1
 │ .lah 1        ›  hapus audio nomor 1
+│ .rn 1 Nama    ›  ganti nama audio nomor 1
 │ .a (reply)    ›  reply stiker bersuara → ambil audionya (MP3)
 │ .sj (reply)   ›  stiker bersuara → stiker biasa
 │
@@ -1385,6 +1386,8 @@ async function start() {
       await handleAudioList(sock, m, from, text)
     } else if (cmd === 'lah') {
       await handleAudioDelete(sock, m, from, text)
+    } else if (cmd === 'rn' || cmd === 'rename') {
+      await handleAudioRename(sock, m, from, text)
     } else if (cmd === 'a') {
       await handleStickerAudio(sock, m, from, msg)
     } else if (cmd === 'sj') {
