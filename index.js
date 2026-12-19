@@ -22,8 +22,6 @@ const execFileP = promisify(execFile)
 
 const PHONE = '62' // ganti dengan nomor WhatsApp format 62xxx tanpa +
 const PREFIXES = ['.', '!']
-const PACK_NAME = '‎ '
-const PACK_AUTHOR = '‎ '
 // Batas stiker video / audio stiker. Angka dari laporan beta WhatsApp:
 // audio stiker maks 10 detik, ukuran stiker animasi maks ~1 MB. Ubah di sini kalau WhatsApp ganti batasnya.
 const MAX_VIDEO_SEC = 10
@@ -46,7 +44,6 @@ const MENU_TEXT = `╔═══════════════════�
 │ .s            ›  gambar / video → stiker
 │ .s (reply)    ›  reply media lalu ketik .s
 │ .sa           ›  simpan audio reply / gambar → stiker bersuara
-│ Audio/VN masuk ›  otomatis tersimpan per pengguna
 │ .la           ›  daftar audio tersimpan milik sendiri
 │ .la 1         ›  kirim audio nomor 1
 │ .lah 1        ›  hapus audio nomor 1
@@ -174,8 +171,6 @@ async function addExif(webpPath) {
   await img.load(webpPath)
   const json = {
     'sticker-pack-id': crypto.randomUUID(),
-    'sticker-pack-name': PACK_NAME,
-    'sticker-pack-publisher': PACK_AUTHOR,
     emojis: ['🤖'],
   }
   const header = Buffer.from([
@@ -1333,41 +1328,7 @@ async function start() {
     const msg = m.message
 
     // Deteksi audio/VN yang dikirim langsung ke bot dan simpan otomatis per pengirim.
-    // Pesan dengan caption .sa dilewatkan agar tidak tersimpan dua kali.
-    const incomingText = (
-      msg.conversation ||
-      msg.extendedTextMessage?.text ||
-      msg.imageMessage?.caption ||
-      msg.videoMessage?.caption ||
-      msg.documentMessage?.caption ||
-      msg.audioMessage?.caption ||
-      ''
-    ).trim()
-    const incomingAudio = msg.audioMessage ||
-      (msg.documentMessage?.mimetype?.startsWith('audio/') ? msg.documentMessage : null)
-    if (incomingAudio && !/^\.sa(?:\s|$)/i.test(incomingText)) {
-      let autoAudioTmp
-      try {
-        const audioBuffer = await downloadMediaMessage(m, 'buffer', {}, {
-          reuploadRequest: sock.updateMediaMessage,
-        })
-        const rawPath = path.join(TMP, crypto.randomUUID() + '.bin')
-        autoAudioTmp = rawPath
-        fs.writeFileSync(rawPath, audioBuffer)
-        const converted = await extractAudio(rawPath, MAX_AUDIO_SEC)
-        const savedFile = path.join(savedAudioDir(m), 'audio-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8) + '.ogg')
-        fs.copyFileSync(converted, savedFile)
-        cleanup([converted])
-        console.log('[AUTO AUDIO] tersimpan:', savedFile)
-      } catch (err) {
-        console.error('[AUTO AUDIO] gagal menyimpan:', err)
-      } finally {
-        cleanup([autoAudioTmp])
-      }
-    }
-
-    // ---- stiker masuk: arsipkan audionya (dipakai .a). Info diagnosa hanya dibalas di chat pribadi
-    // dan hanya kalau DEBUG_STIKER aktif ----
+    // Pesan dengan caption .sa dilewatkBUG_STIKER aktif ----
     const bare = Object.keys(msg).every((k) => k === 'messageContextInfo' || k === 'senderKeyDistributionMessage')
     const unknownSound = bare && msg.pbRaw && msg.pbRaw.includes('image/webp') && msg.pbRaw.includes('audio/')
     if (msg.stickerMessage || msg.stickerAudioRaw || msg.stickerDump || unknownSound) {
