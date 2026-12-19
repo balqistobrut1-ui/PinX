@@ -43,9 +43,10 @@ const MENU_TEXT = `╔═══════════════════�
 ┌─〔 🎨 *STIKER* 〕
 │ .s            ›  gambar / video → stiker
 │ .s (reply)    ›  reply media lalu ketik .s
-│ .sa           ›  simpan audio reply / gambar → stiker bersuara
+│ .sa           ›  simpan audio / tampilkan pilihan audio
+│ .sa 2         ›  buat stiker bersuara pakai audio nomor 2
 │ .la           ›  daftar audio tersimpan milik sendiri
-│ .la 1         ›  kirim audio nomor 1
+│ .la 1         ›  kirim audio nomor 1 (MP3 biasa)
 │ .lah 1        ›  hapus audio nomor 1
 │ .rn 1 Nama    ›  ganti nama audio nomor 1
 │ .a (reply)    ›  reply stiker bersuara → ambil audionya (MP3)
@@ -531,6 +532,23 @@ function getCachedOutgoingAudio(id) {
   } catch { return null }
 }
 
+const OUT_STICKER_DIR = path.join(__dirname, 'saved_audio', 'outgoing_stickers')
+fs.mkdirSync(OUT_STICKER_DIR, { recursive: true })
+function outgoingStickerFile(id) {
+  return path.join(OUT_STICKER_DIR, String(id).replace(/[^\\w.-]/g, '_') + '.webp')
+}
+function cacheOutgoingSticker(id, buffer) {
+  if (!id || !buffer?.length) return
+  try {
+    fs.writeFileSync(outgoingStickerFile(id), buffer)
+    const files = fs.readdirSync(OUT_STICKER_DIR).map((name) => ({ name, time: fs.statSync(path.join(OUT_STICKER_DIR, name)).mtimeMs })).sort((a, b) => b.time - a.time)
+    for (const old of files.slice(200)) fs.unlinkSync(path.join(OUT_STICKER_DIR, old.name))
+  } catch (err) { console.error('[OUT STICKER CACHE] gagal:', err.message) }
+}
+function getCachedOutgoingSticker(id) {
+  if (!id) return null
+  try { const file = outgoingStickerFile(id); return fs.existsSync(file) ? fs.readFileSync(file) : null } catch { return null }
+}
 
 let decodePatched = false
 function patchDecodeForAudioSticker() {
@@ -591,13 +609,14 @@ async function videoMaxSide(file) {
 
 // ambil audio dari video -> OGG Opus (opsi ffmpeg ini wajib, kalau tidak audionya tidak bisa diputar)
 async function extractAudio(inputPath, sec) {
+  const out = path.join(TMP, crypto.randomUUID() + '.mp3')
+  await runFfmpeg(['-i', inputPath, '-vn', '-t', String(sec), '-map', '0:a:0', '-c:a', 'libmp3lame', '-q:a', '2', out])
+  return out
+}
+
+async function audioToOggOpus(inputPath) {
   const out = path.join(TMP, crypto.randomUUID() + '.ogg')
-  await runFfmpeg([
-    '-i', inputPath, '-vn', '-t', String(sec),
-    '-c:a', 'libopus', '-ac', '1', '-ar', '48000',
-    '-vbr', 'on', '-compression_level', '10', '-frame_duration', '20',
-    '-avoid_negative_ts', 'make_zero', out,
-  ])
+  await runFfmpeg(['-i', inputPath, '-vn', '-map', '0:a:0', '-c:a', 'libopus', '-ac', '1', '-ar', '48000', '-vbr', 'on', '-compression_level', '10', '-frame_duration', '20', '-avoid_negative_ts', 'make_zero', out])
   return out
 }
 
@@ -613,29 +632,24 @@ async function audioToMp3(inputPath) {
 async function sendSoundSticker(sock, from, m, webpBuf, audioPath, sec, animated = true) {
   patchEncodeForAudioSticker()
   const upload = sock.waUploadToServer
-
-  const st = await prepareWAMessageMedia({ sticker: webpBuf }, { upload })
-  const au = await prepareWAMessageMedia(
-    { audio: fs.readFileSync(audioPath), mimetype: 'audio/ogg; codecs=opus', ptt: false, seconds: sec },
-    { upload }
-  )
-  const stickerMsg = st.stickerMessage
-  const audioMsg = au.audioMessage
-  stickerMsg.isAnimated = animated
-  stickerMsg.contextInfo = {
-    stanzaId: m.key.id,
-    participant: m.key.participant || m.key.remoteJid,
-    quotedMessage: m.message,
-  }
-
-  const stickerBytes = Buffer.from(proto.Message.StickerMessage.encode(stickerMsg).finish())
-  const audioBytes = Buffer.from(proto.Message.AudioMessage.encode(audioMsg).finish())
-  const stickerWithAudio = Buffer.concat([stickerBytes, lenField(STICKER_AUDIO_FIELD, audioBytes)])
-  const innerMessage = lenField(26, stickerWithAudio) // Message.stickerMessage = 26
-  const futureProof = lenField(1, innerMessage) // FutureProofMessage.message = 1
-
-  const messageId = (generateMessageIDV2 || generateMessageID)(sock.user?.id)
-  await sock.relayMessage(from, { rawAudioSticker: futureProof }, { messageId })
+  let oggPath
+  try {
+    oggPath = await audioToOggOpus(audioPath)
+    const st = await prepareWAMessageMedia({ sticker: webpBuf }, { upload })
+    const au = await prepareWAMessageMedia({ audio: fs.readFileSync(oggPath), mimetype: 'audio/ogg; codecs=opus', ptt: false, seconds: sec }, { upload })
+    const stickerMsg = st.stickerMessage
+    const audioMsg = au.audioMessage
+    stickerMsg.isAnimated = animated
+    stickerMsg.contextInfo = { stanzaId: m.key.id, participant: m.key.participant || m.key.remoteJid, quotedMessage: m.message }
+    const stickerBytes = Buffer.from(proto.Message.StickerMessage.encode(stickerMsg).finish())
+    const audioBytes = Buffer.from(proto.Message.AudioMessage.encode(audioMsg).finish())
+    const stickerWithAudio = Buffer.concat([stickerBytes, lenField(STICKER_AUDIO_FIELD, audioBytes)])
+    const innerMessage = lenField(26, stickerWithAudio)
+    const futureProof = lenField(1, innerMessage)
+    const messageId = (generateMessageIDV2 || generateMessageID)(sock.user?.id)
+    await sock.relayMessage(from, { rawAudioSticker: futureProof }, { messageId })
+    cacheOutgoingSticker(messageId, webpBuf)
+  } finally { cleanup([oggPath]) }
 }
 
 // ---------- .sa: simpan audio, lalu gambar + audio -> stiker bersuara ----------
@@ -659,7 +673,7 @@ function savedAudioDir(m) {
 
 function savedAudioFiles(m) {
   return fs.readdirSync(savedAudioDir(m))
-    .filter((f) => /^audio-[\w-]+\.ogg$/.test(f))
+    .filter((f) => /^audio-[\w-]+\.(?:mp3|ogg)$/.test(f))
     .map((name) => {
       const file = path.join(savedAudioDir(m), name)
       let label = ''
@@ -698,11 +712,11 @@ async function handleAudioList(sock, m, from, text) {
       return reply('Nomor audio tidak valid. Ketik .la untuk melihat daftar.')
     }
     const selected = files[Number(arg) - 1]
-    return sock.sendMessage(from, {
-      audio: fs.readFileSync(selected.file),
-      mimetype: 'audio/ogg; codecs=opus',
-      ptt: true,
-    }, { quoted: m })
+    let mp3Path
+    try {
+      mp3Path = selected.file.endsWith('.mp3') ? selected.file : await audioToMp3(selected.file)
+      return await sock.sendMessage(from, { audio: fs.readFileSync(mp3Path), mimetype: 'audio/mpeg', ptt: false }, { quoted: m })
+    } finally { if (mp3Path && mp3Path !== selected.file) cleanup([mp3Path]) }
   }
   const lines = files.map((f, i) => {
     const d = new Date(f.time).toLocaleString('id-ID')
@@ -766,7 +780,7 @@ function unwrapMessageContent(message) {
   return current || {}
 }
 
-async function handleSa(sock, m, from, msg) {
+async function handleSa(sock, m, from, msg, text) {
   const reply = (text) => sock.sendMessage(from, { text }, { quoted: m })
   const commandMsg = unwrapMessageContent(msg)
   const ctx = msg.extendedTextMessage?.contextInfo || commandMsg.extendedTextMessage?.contextInfo
@@ -794,8 +808,14 @@ async function handleSa(sock, m, from, msg) {
   }
 
   const audioFiles = savedAudioFiles(m)
-  const saved = audioFiles[0]?.file
-  if (isVisual && !saved) return reply('Belum ada audio tersimpan. Kirim/reply audio atau VN dengan .sa dulu.')
+  const arg = (text || '').trim().split(/\s+/)[1]
+  if (isVisual && !audioFiles.length) return reply('Belum ada audio tersimpan. Reply audio dengan .sa dulu untuk menyimpannya.')
+  if (isVisual && arg === undefined) {
+    const lines = audioFiles.map((f, i) => (i + 1) + '. ' + (f.label || 'Audio ' + (i + 1)))
+    return reply('🎵 PILIH AUDIO UNTUK STIKER\n' + lines.join('\n') + '\n\nBalas stiker ini dengan .sa nomor\nContoh: .sa 2')
+  }
+  if (isVisual && (!/^\d+$/.test(arg) || Number(arg) < 1 || Number(arg) > audioFiles.length)) return reply('Nomor audio tidak valid. Ketik .la untuk melihat daftar, lalu reply stiker dengan .sa nomor.')
+  const saved = isVisual ? audioFiles[Number(arg) - 1].file : null
 
   let inputPath, webpPath, tmpAudio
   try {
@@ -805,7 +825,7 @@ async function handleSa(sock, m, from, msg) {
     const mediaType = isAudio
       ? (target.audioMessage ? 'audio' : 'document')
       : (isSticker ? 'sticker' : 'image')
-    let buffer = isAudio ? getCachedOutgoingAudio(ctx?.stanzaId) : null
+    let buffer = isAudio ? getCachedOutgoingAudio(ctx?.stanzaId) : (isSticker ? getCachedOutgoingSticker(ctx?.stanzaId) : null)
     if (!buffer) {
       try {
         buffer = await downloadContentBuffer(mediaContent, mediaType)
@@ -824,7 +844,7 @@ async function handleSa(sock, m, from, msg) {
       inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
       fs.writeFileSync(inputPath, buffer)
       tmpAudio = await extractAudio(inputPath, MAX_AUDIO_SEC)
-      const savedFile = path.join(savedAudioDir(m), 'audio-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8) + '.ogg')
+      const savedFile = path.join(savedAudioDir(m), 'audio-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8) + '.mp3')
       fs.copyFileSync(tmpAudio, savedFile)
       const d = await mediaDuration(savedFile)
       const count = savedAudioFiles(m).length
@@ -1406,7 +1426,7 @@ async function start() {
     if (cmd === 's' || cmd === 'stiker' || cmd === 'sticker') {
       await handleSticker(sock, m, from, msg)
     } else if (cmd === 'sa') {
-      await handleSa(sock, m, from, msg)
+      await handleSa(sock, m, from, msg, text)
     } else if (cmd === 'la') {
       await handleAudioList(sock, m, from, text)
     } else if (cmd === 'lah') {
