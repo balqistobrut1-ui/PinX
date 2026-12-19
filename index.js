@@ -45,7 +45,9 @@ const MENU_TEXT = `╔═══════════════════�
 ┌─〔 🎨 *STIKER* 〕
 │ .s            ›  gambar / video → stiker
 │ .s (reply)    ›  reply media lalu ketik .s
-│ .sa           ›  reply audio (simpan), lalu gambar → stiker bersuara
+│ .sa           ›  reply audio (simpan banyak), gambar → stiker bersuara
+│ .la           ›  daftar audio tersimpan milik sendiri
+│ .la 1         ›  kirim audio nomor 1
 │ .a (reply)    ›  reply stiker bersuara → ambil audionya (MP3)
 │ .sj (reply)   ›  stiker bersuara → stiker biasa
 │
@@ -65,9 +67,11 @@ const MENU_TEXT = `╔═══════════════════�
 
 // ---------- helper umum ----------
 function ytdlp(args) {
-  return execFileP('yt-dlp', ['--no-warnings', '--concurrent-fragments', '4', ...args], {
-    maxBuffer: 50 * 1024 * 1024,
-  }).then((r) => r.stdout)
+  return execFileP('yt-dlp', [
+    '--no-warnings', '--retries', '3', '--fragment-retries', '3',
+    '--extractor-retries', '3', '--socket-timeout', '30',
+    '--concurrent-fragments', '4', ...args,
+  ], { maxBuffer: 50 * 1024 * 1024 }).then((r) => r.stdout)
 }
 
 async function fetchBuffer(url, headers = {}) {
@@ -597,10 +601,46 @@ const AUDIO_DIR = path.join(__dirname, 'saved_audio')
 fs.mkdirSync(AUDIO_DIR, { recursive: true })
 const MAX_AUDIO_SEC = 10
 
-// satu slot audio per pengirim; tetap tersimpan sampai diganti audio baru
-function savedAudioPath(m) {
+// Arsip audio dipisah per pengguna (di grup memakai JID pengirim).
+function savedAudioDir(m) {
   const who = m.key.participant || m.key.remoteJid
-  return path.join(AUDIO_DIR, who.replace(/[^\w.-]/g, '_') + '.ogg')
+  const safe = String(who).replace(/[^\w.-]/g, '_')
+  const dir = path.join(AUDIO_DIR, safe)
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function savedAudioFiles(m) {
+  return fs.readdirSync(savedAudioDir(m))
+    .filter((f) => /^audio-[\w-]+\.ogg$/.test(f))
+    .map((name) => {
+      const file = path.join(savedAudioDir(m), name)
+      return { name, file, time: fs.statSync(file).mtimeMs }
+    })
+    .sort((a, b) => b.time - a.time)
+}
+
+async function handleAudioList(sock, m, from, text) {
+  const reply = (message) => sock.sendMessage(from, { text: message }, { quoted: m })
+  const files = savedAudioFiles(m)
+  if (!files.length) return reply('Belum ada audio tersimpan. Reply audio/VN dengan .sa dulu.')
+  const arg = text.trim().split(/\s+/)[1]
+  if (arg !== undefined) {
+    if (!/^\d+$/.test(arg) || Number(arg) < 1 || Number(arg) > files.length) {
+      return reply('Nomor audio tidak valid. Ketik .la untuk melihat daftar.')
+    }
+    const selected = files[Number(arg) - 1]
+    return sock.sendMessage(from, {
+      audio: fs.readFileSync(selected.file),
+      mimetype: 'audio/ogg; codecs=opus',
+      ptt: true,
+    }, { quoted: m })
+  }
+  const lines = files.map((f, i) => {
+    const d = new Date(f.time).toLocaleString('id-ID')
+    return `${i + 1}. ${f.name.replace(/^audio-/, '').replace(/\.ogg$/, '')} · ${d}`
+  })
+  return reply('🎵 AUDIO TERSIMPAN (terbaru nomor 1)\n' + lines.join('\n') + '\n\nKetik .la nomor untuk mengirim audio.')
 }
 
 async function mediaDuration(file) {
@@ -640,8 +680,9 @@ async function handleSa(sock, m, from, msg) {
     )
   }
 
-  const saved = savedAudioPath(m)
-  if (isVisual && !fs.existsSync(saved)) {
+  const audioFiles = savedAudioFiles(m)
+  const saved = audioFiles[0]?.file
+  if (isVisual && !saved) {
     return reply('Belum ada audio tersimpan. Reply audio/VN dengan .sa dulu.')
   }
 
@@ -655,9 +696,11 @@ async function handleSa(sock, m, from, msg) {
       inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
       fs.writeFileSync(inputPath, buffer)
       tmpAudio = await extractAudio(inputPath, MAX_AUDIO_SEC)
-      fs.copyFileSync(tmpAudio, saved)
-      const d = await mediaDuration(saved)
-      return reply(`✅ Audio disimpan, ${d.toFixed(1)} detik.\nSekarang reply gambar atau stiker biasa tanpa suara dengan .sa.`)
+      const savedFile = path.join(savedAudioDir(m), 'audio-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8) + '.ogg')
+      fs.copyFileSync(tmpAudio, savedFile)
+      const d = await mediaDuration(savedFile)
+      const count = savedAudioFiles(m).length
+      return reply(`✅ Audio baru disimpan (${d.toFixed(1)} detik). Total: ${count} audio.\nKetik .la untuk melihat daftar.`)
     }
 
     await reply('⏳ Bikin stiker bersuara...')
@@ -993,43 +1036,67 @@ async function handleTikTok(sock, m, from, text, audioOnly) {
     return sock.sendMessage(from, { text: 'Kirim linknya juga, contoh: .tt https://vt.tiktok.com/xxxx' }, { quoted: m })
   }
 
-  const url = match[0]
+  const url = match[0].replace(/[),.]+$/, '')
   const base = path.join(TMP, crypto.randomUUID())
   const files = []
+  const findOutput = () => fs.readdirSync(TMP)
+    .filter((f) => f.startsWith(path.basename(base) + '.'))
+    .map((f) => path.join(TMP, f))
+  const detail = (err) => {
+    const raw = [err?.stderr, err?.stdout, err?.message].filter(Boolean).join('\n')
+    return raw.split('\n').map((x) => x.trim()).filter(Boolean).slice(-5).join('\n').slice(0, 900)
+  }
 
   try {
-    await sock.sendMessage(from, { text: '⏳ Lagi download...' }, { quoted: m })
+    await sock.sendMessage(from, { text: '⏳ Lagi download TikTok...' }, { quoted: m })
 
     if (audioOnly) {
-      await ytdlp(['-x', '--audio-format', 'mp3', '-o', base + '.%(ext)s', url])
-      files.push(base + '.mp3')
-      await sock.sendMessage(from, { audio: fs.readFileSync(base + '.mp3'), mimetype: 'audio/mpeg' }, { quoted: m })
+      await ytdlp(['--referer', 'https://www.tiktok.com/', '-x', '--audio-format', 'mp3', '-o', base + '.%(ext)s', url])
+      const out = findOutput().find((f) => f.toLowerCase().endsWith('.mp3'))
+      if (!out) throw new Error('yt-dlp selesai tetapi file MP3 tidak ditemukan')
+      files.push(out)
+      await sock.sendMessage(from, { audio: fs.readFileSync(out), mimetype: 'audio/mpeg' }, { quoted: m })
       return
     }
 
-    // coba video langsung (satu kali request, judul dicetak sekalian)
+    // Coba unduh video; nama ekstensi mengikuti hasil yt-dlp agar tidak salah membaca file.
     try {
-      const out = await ytdlp(['--print', '%(title)s', '--no-simulate', '-f', 'mp4/best', '-o', base + '.mp4', url])
-      files.push(base + '.mp4')
-      const caption = out.trim().split('\n')[0] || ''
-      await sock.sendMessage(from, { video: fs.readFileSync(base + '.mp4'), caption }, { quoted: m })
-      return
-    } catch {}
+      await ytdlp([
+        '--referer', 'https://www.tiktok.com/', '--user-agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
+        '-f', 'bv*[ext=mp4]+ba/b[ext=mp4]/b',
+        '--merge-output-format', 'mp4', '-o', base + '.%(ext)s', url,
+      ])
+      const out = findOutput().find((f) => /\.(mp4|mkv|webm)$/i.test(f))
+      if (out) {
+        files.push(...findOutput())
+        const buf = fs.readFileSync(out)
+        if (detectKind(buf) === 'mp4') {
+          await sock.sendMessage(from, { video: buf }, { quoted: m })
+          return
+        }
+      }
+    } catch (err) {
+      console.error('[TT] download video gagal:', detail(err))
+    }
 
-    // fallback: postingan foto / slide
-    const info = JSON.parse(await ytdlp(['-J', url]))
-    const images = (info.entries || []).map((e) => e.url || e.thumbnail).filter(Boolean)
-    if (!images.length) throw new Error('tidak ada media')
-
+    // Fallback untuk postingan foto/slide TikTok.
+    const info = JSON.parse(await ytdlp(['--referer', 'https://www.tiktok.com/', '-J', url]))
+    const entries = info.entries?.length ? info.entries : [info]
+    const images = entries.map((e) => e.url || e.thumbnail).filter(Boolean)
+    if (!images.length) throw new Error('yt-dlp tidak menemukan video atau foto pada postingan')
     for (let i = 0; i < images.length; i++) {
-      const buf = await fetchBuffer(images[i])
+      const buf = await fetchBuffer(images[i], { 'User-Agent': 'Mozilla/5.0', Referer: 'https://www.tiktok.com/' })
       await sendMedia(sock, from, m, buf, i === 0 ? info.title || '' : '')
     }
   } catch (err) {
-    console.error('TikTok error:', err)
-    await sock.sendMessage(from, { text: '❌ Gagal download TikTok. Pastikan link publik dan yt-dlp sudah update.' }, { quoted: m })
+    const why = detail(err) || err.message || 'penyebab tidak diketahui'
+    console.error('[TT] gagal:', why)
+    await sock.sendMessage(from, {
+      text: '❌ TikTok gagal diunduh. Detail: ' + why,
+    }, { quoted: m })
   } finally {
-    cleanup(files)
+    cleanup([...new Set([...files, ...findOutput()])])
   }
 }
 
@@ -1304,6 +1371,8 @@ async function start() {
       await handleSticker(sock, m, from, msg)
     } else if (cmd === 'sa') {
       await handleSa(sock, m, from, msg)
+    } else if (cmd === 'la') {
+      await handleAudioList(sock, m, from, text)
     } else if (cmd === 'a') {
       await handleStickerAudio(sock, m, from, msg)
     } else if (cmd === 'sj') {
