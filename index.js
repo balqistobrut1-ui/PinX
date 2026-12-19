@@ -504,6 +504,33 @@ function getCachedStickerAudio(id) {
   } catch {}
   return null
 }
+ 
+// Cache audio yang dikirim bot sendiri agar bisa disimpan lagi dengan .sa saat di-reply.
+const OUT_AUDIO_DIR = path.join(__dirname, 'saved_audio', 'outgoing_cache')
+fs.mkdirSync(OUT_AUDIO_DIR, { recursive: true })
+function outgoingAudioFile(id) {
+  return path.join(OUT_AUDIO_DIR, String(id).replace(/[^\\w.-]/g, '_') + '.bin')
+}
+function cacheOutgoingAudio(id, buffer) {
+  if (!id || !buffer?.length) return
+  try {
+    fs.writeFileSync(outgoingAudioFile(id), buffer)
+    const files = fs.readdirSync(OUT_AUDIO_DIR)
+      .map((name) => ({ name, time: fs.statSync(path.join(OUT_AUDIO_DIR, name)).mtimeMs }))
+      .sort((a, b) => b.time - a.time)
+    for (const old of files.slice(200)) fs.unlinkSync(path.join(OUT_AUDIO_DIR, old.name))
+  } catch (err) {
+    console.error('[OUT AUDIO CACHE] gagal:', err.message)
+  }
+}
+function getCachedOutgoingAudio(id) {
+  if (!id) return null
+  try {
+    const file = outgoingAudioFile(id)
+    return fs.existsSync(file) ? fs.readFileSync(file) : null
+  } catch { return null }
+}
+
 
 let decodePatched = false
 function patchDecodeForAudioSticker() {
@@ -778,16 +805,18 @@ async function handleSa(sock, m, from, msg) {
     const mediaType = isAudio
       ? (target.audioMessage ? 'audio' : 'document')
       : (isSticker ? 'sticker' : 'image')
-    let buffer
-    try {
-      buffer = await downloadContentBuffer(mediaContent, mediaType)
-    } catch (directErr) {
-      console.error('.sa direct download gagal:', directErr.message)
-      // Fallback untuk pesan media yang masih memiliki URL pada objek pesan lengkap.
-      if (!mediaMsg.key?.id || !mediaMsg.message) throw directErr
-      buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
-        reuploadRequest: sock.updateMediaMessage,
-      })
+    let buffer = isAudio ? getCachedOutgoingAudio(ctx?.stanzaId) : null
+    if (!buffer) {
+      try {
+        buffer = await downloadContentBuffer(mediaContent, mediaType)
+      } catch (directErr) {
+        console.error('.sa direct download gagal:', directErr.message)
+        // Fallback untuk pesan media yang masih memiliki URL pada objek pesan lengkap.
+        if (!mediaMsg.key?.id || !mediaMsg.message) throw directErr
+        buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
+          reuploadRequest: sock.updateMediaMessage,
+        })
+      }
     }
     if (!buffer?.length) throw new Error('Media kosong atau URL media tidak tersedia pada pesan kutipan.')
 
@@ -847,7 +876,9 @@ async function handleStickerAudio(sock, m, from, msg) {
     inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
     fs.writeFileSync(inputPath, buffer)
     mp3Path = await audioToMp3(inputPath)
-    await sock.sendMessage(from, { audio: fs.readFileSync(mp3Path), mimetype: 'audio/mpeg' }, { quoted: m })
+    const outAudio = fs.readFileSync(mp3Path)
+    const sentAudio = await sock.sendMessage(from, { audio: outAudio, mimetype: 'audio/mpeg' }, { quoted: m })
+    cacheOutgoingAudio(sentAudio?.key?.id, outAudio)
   } catch (err) {
     console.error('.a gagal:', err)
     await reply('❌ Gagal ambil audio dari stiker.\nPenyebab: ' + String(err?.message || err).replace(/\\s+/g, ' ').slice(0, 350))
