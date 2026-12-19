@@ -627,12 +627,33 @@ function savedAudioDir(m) {
 
 function savedAudioFiles(m) {
   return fs.readdirSync(savedAudioDir(m))
-    .filter((f) => /^audio-[\w-]+\.ogg$/.test(f))
+    .filter((f) => /^audio-[\\w-]+\\.ogg$/.test(f))
     .map((name) => {
       const file = path.join(savedAudioDir(m), name)
-      return { name, file, time: fs.statSync(file).mtimeMs }
+      let label = ''
+      try { label = JSON.parse(fs.readFileSync(file + '.json', 'utf8')).label || '' } catch {}
+      return { name, file, label, time: fs.statSync(file).mtimeMs }
     })
     .sort((a, b) => b.time - a.time)
+}
+
+async function handleAudioRename(sock, m, from, text) {
+  const reply = (message) => sock.sendMessage(from, { text: message }, { quoted: m })
+  const parts = text.trim().split(/\\s+/)
+  const number = Number(parts[1])
+  const label = parts.slice(2).join(' ').trim()
+  const files = savedAudioFiles(m)
+  if (!files.length) return reply('Belum ada audio tersimpan.')
+  if (!/^\\d+$/.test(parts[1] || '') || number < 1 || number > files.length || !label) {
+    return reply('Cara pakai: .rn nomor Nama Audio\\nContoh: .rn 1 Lagu favorit')
+  }
+  try {
+    fs.writeFileSync(files[number - 1].file + '.json', JSON.stringify({ label: label.slice(0, 80) }), 'utf8')
+    return reply('✅ Nama audio nomor ' + number + ' diubah menjadi: ' + label.slice(0, 80))
+  } catch (err) {
+    console.error('.rn gagal:', err)
+    return reply('❌ Gagal mengganti nama audio.')
+  }
 }
 
 async function handleAudioList(sock, m, from, text) {
@@ -669,10 +690,11 @@ async function handleAudioDelete(sock, m, from, text) {
   const selected = files[Number(arg) - 1]
   try {
     fs.unlinkSync(selected.file)
-    return reply(`🗑️ Audio nomor ${arg} berhasil dihapus. Sisa ${files.length - 1} audio.\\nKetik .la untuk melihat daftar terbaru.`)
+    if (fs.existsSync(selected.file + '.json')) fs.unlinkSync(selected.file + '.json')
+    return reply('🗑️ Audio nomor ' + arg + ' berhasil dihapus. Sisa ' + (files.length - 1) + ' audio.\\nKetik .la untuk melihat daftar terbaru.')
   } catch (err) {
     console.error('.lah gagal:', err)
-    return reply('❌ Gagal menghapus audio. Coba lagi.')
+    return reply('❌ Gagal menghapus audio: ' + (err.message || err))
   }
 }
 
@@ -687,43 +709,56 @@ async function mediaDuration(file) {
   }
 }
 
+function unwrapMessageContent(message) {
+  let current = message
+  for (let i = 0; i < 8 && current; i++) {
+    const next = current.ephemeralMessage?.message ||
+      current.viewOnceMessage?.message ||
+      current.viewOnceMessageV2?.message ||
+      current.viewOnceMessageV2Extension?.message ||
+      current.documentWithCaptionMessage?.message ||
+      current.editedMessage?.message
+    if (!next) break
+    current = next
+  }
+  return current || {}
+}
+
 async function handleSa(sock, m, from, msg) {
   const reply = (text) => sock.sendMessage(from, { text }, { quoted: m })
-  const ctx = msg.extendedTextMessage?.contextInfo
+  const commandMsg = unwrapMessageContent(msg)
+  const ctx = msg.extendedTextMessage?.contextInfo || commandMsg.extendedTextMessage?.contextInfo
   let mediaMsg = null
-  if (msg.imageMessage) {
+  let target = null
+
+  if (commandMsg.imageMessage || commandMsg.stickerMessage || commandMsg.audioMessage ||
+      commandMsg.documentMessage?.mimetype?.startsWith('audio/')) {
     mediaMsg = m
+    target = commandMsg
   } else if (ctx?.quotedMessage) {
+    target = unwrapMessageContent(ctx.quotedMessage)
     mediaMsg = {
-      key: { remoteJid: from, id: ctx.stanzaId, participant: ctx.participant, fromMe: false },
+      key: { remoteJid: from, id: ctx.stanzaId, participant: ctx.participant, fromMe: !!ctx.fromMe },
       message: ctx.quotedMessage,
     }
   }
 
-  const target = mediaMsg?.message
-  const isAudio = !!target?.audioMessage
+  const isAudio = !!(target?.audioMessage || target?.documentMessage?.mimetype?.startsWith('audio/'))
   const isImage = !!target?.imageMessage
   const isSticker = !!target?.stickerMessage
   const isVisual = isImage || isSticker
-  if (!isAudio && !isVisual) {
-    return reply(
-      'Cara pakai .sa:\n' +
-      '1. Reply audio/VN dengan .sa (audio disimpan)\n' +
-      '2. Reply gambar atau stiker biasa tanpa suara dengan .sa'
-    )
+  if (!mediaMsg || (!isAudio && !isVisual)) {
+    return reply('Cara pakai .sa:\\n1. Reply audio/VN dengan .sa untuk menyimpan audio\\n2. Reply gambar/stiker biasa dengan .sa untuk membuat stiker bersuara\\nPastikan media bukan pesan sekali lihat.')
   }
 
   const audioFiles = savedAudioFiles(m)
   const saved = audioFiles[0]?.file
-  if (isVisual && !saved) {
-    return reply('Belum ada audio tersimpan. Reply audio/VN dengan .sa dulu.')
-  }
+  if (isVisual && !saved) return reply('Belum ada audio tersimpan. Kirim/reply audio atau VN dengan .sa dulu.')
 
   let inputPath, webpPath, tmpAudio
   try {
-    const buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
-      reuploadRequest: sock.updateMediaMessage,
-    })
+    const buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage })
+    if (!buffer?.length) throw new Error('Media kosong atau tidak bisa diunduh dari pesan kutipan.')
 
     if (isAudio) {
       inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
@@ -733,14 +768,12 @@ async function handleSa(sock, m, from, msg) {
       fs.copyFileSync(tmpAudio, savedFile)
       const d = await mediaDuration(savedFile)
       const count = savedAudioFiles(m).length
-      return reply(`✅ Audio baru disimpan (${d.toFixed(1)} detik). Total: ${count} audio.\nKetik .la untuk melihat daftar.`)
+      return reply('✅ Audio tersimpan sebagai Audio ' + count + ' (' + d.toFixed(1) + ' detik).\\nKetik .la untuk daftar, lalu .rn nomor Nama untuk mengganti namanya.')
     }
 
     await reply('⏳ Bikin stiker bersuara...')
     inputPath = path.join(TMP, crypto.randomUUID() + (isSticker ? '.webp' : '.jpg'))
     fs.writeFileSync(inputPath, buffer)
-    // Stiker WhatsApp sudah WebP: jangan encode ulang dengan FFmpeg.
-    // Cukup tambahkan metadata agar kualitas dan format aslinya tetap terjaga.
     webpPath = isSticker ? inputPath : await toWebp(inputPath, false)
     const finalBuf = await addExif(webpPath)
     const sec = Math.min(MAX_AUDIO_SEC, Math.max(1, Math.round(await mediaDuration(saved))))
@@ -752,99 +785,6 @@ async function handleSa(sock, m, from, msg) {
   } finally {
     cleanup([inputPath, webpPath, tmpAudio])
   }
-}
-
-// ---------- .toaudio: video apa pun -> file audio MP3 ----------
-async function videoToMp3(inputPath) {
-  const out = path.join(TMP, crypto.randomUUID() + '.mp3')
-  await runFfmpeg(['-i', inputPath, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', out])
-  return out
-}
-
-// video biasa, video bulat (video note), atau video yang dikirim sebagai dokumen
-function pickVideo(message) {
-  if (!message) return null
-  if (message.videoMessage) return message.videoMessage
-  if (message.ptvMessage) return message.ptvMessage
-  if (message.documentMessage?.mimetype?.startsWith('video/')) return message.documentMessage
-  return null
-}
-
-async function handleToAudio(sock, m, from, msg) {
-  const reply = (text) => sock.sendMessage(from, { text }, { quoted: m })
-  const ctx = msg.extendedTextMessage?.contextInfo
-  let mediaMsg = null
-  if (pickVideo(msg)) {
-    mediaMsg = m
-  } else if (pickVideo(ctx?.quotedMessage)) {
-    mediaMsg = {
-      key: { remoteJid: from, id: ctx.stanzaId, participant: ctx.participant, fromMe: false },
-      message: ctx.quotedMessage,
-    }
-  }
-  if (!mediaMsg) {
-    return reply('Kirim video dengan caption .toaudio, atau reply video dengan .toaudio')
-  }
-
-  let inputPath, mp3Path
-  try {
-    await reply('⏳ Ambil audio...')
-    const buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
-      reuploadRequest: sock.updateMediaMessage,
-    })
-    inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
-    fs.writeFileSync(inputPath, buffer)
-
-    if (!(await hasAudioStream(inputPath))) {
-      return reply('Video ini tidak punya suara.')
-    }
-    mp3Path = await videoToMp3(inputPath)
-    await sock.sendMessage(from, { audio: fs.readFileSync(mp3Path), mimetype: 'audio/mpeg' }, { quoted: m })
-  } catch (err) {
-    console.error('.toaudio gagal:', err)
-    await reply('❌ Gagal ambil audio dari video')
-  } finally {
-    cleanup([inputPath, mp3Path])
-  }
-}
-
-// ---------- .a: reply stiker bersuara -> audio MP3 ----------
-// unduh audio stiker. Kalau dekripsi sebagai audio gagal / hasilnya bukan audio, coba kunci media lain
-async function downloadStickerAudio(sock, audioMsg, key) {
-  const isAudio = async (buf) => {
-    const f = path.join(TMP, crypto.randomUUID() + '.bin')
-    fs.writeFileSync(f, buf)
-    try {
-      return await hasAudioStream(f)
-    } finally {
-      cleanup([f])
-    }
-  }
-  let firstErr = null
-  try {
-    const buf = await downloadMediaMessage({ key, message: { audioMessage: audioMsg } }, 'buffer', {}, {
-      reuploadRequest: sock.updateMediaMessage,
-    })
-    if (await isAudio(buf)) return buf
-    console.error('[.a] hasil unduh bukan audio, coba kunci media lain')
-  } catch (err) {
-    firstErr = err
-    console.error('[.a] unduh sebagai audio gagal:', err.message)
-  }
-  if (typeof downloadContentFromMessage === 'function') {
-    for (const type of ['sticker', 'image']) {
-      try {
-        const stream = await downloadContentFromMessage(audioMsg, type)
-        const chunks = []
-        for await (const c of stream) chunks.push(c)
-        const buf = Buffer.concat(chunks)
-        if (await isAudio(buf)) return buf
-      } catch (err) {
-        console.error(`[.a] unduh sebagai ${type} gagal:`, err.message)
-      }
-    }
-  }
-  throw firstErr || new Error('audio stiker tidak bisa diunduh/didekripsi')
 }
 
 async function handleStickerAudio(sock, m, from, msg) {
