@@ -627,7 +627,7 @@ function savedAudioDir(m) {
 
 function savedAudioFiles(m) {
   return fs.readdirSync(savedAudioDir(m))
-    .filter((f) => /^audio-[\\w-]+\\.ogg$/.test(f))
+    .filter((f) => /^audio-[\w-]+\.ogg$/.test(f))
     .map((name) => {
       const file = path.join(savedAudioDir(m), name)
       let label = ''
@@ -639,13 +639,13 @@ function savedAudioFiles(m) {
 
 async function handleAudioRename(sock, m, from, text) {
   const reply = (message) => sock.sendMessage(from, { text: message }, { quoted: m })
-  const parts = text.trim().split(/\\s+/)
+  const parts = text.trim().split(/\s+/)
   const number = Number(parts[1])
   const label = parts.slice(2).join(' ').trim()
   const files = savedAudioFiles(m)
   if (!files.length) return reply('Belum ada audio tersimpan.')
-  if (!/^\\d+$/.test(parts[1] || '') || number < 1 || number > files.length || !label) {
-    return reply('Cara pakai: .rn nomor Nama Audio\\nContoh: .rn 1 Lagu favorit')
+  if (!/^\d+$/.test(parts[1] || '') || number < 1 || number > files.length || !label) {
+    return reply('Cara pakai: .rn nomor Nama Audio\nContoh: .rn 1 Lagu favorit')
   }
   try {
     fs.writeFileSync(files[number - 1].file + '.json', JSON.stringify({ label: label.slice(0, 80) }), 'utf8')
@@ -674,7 +674,7 @@ async function handleAudioList(sock, m, from, text) {
   }
   const lines = files.map((f, i) => {
     const d = new Date(f.time).toLocaleString('id-ID')
-    return `${i + 1}. ${f.name.replace(/^audio-/, '').replace(/\.ogg$/, '')} · ${d}`
+    return `${i + 1}. ${f.label || 'Audio ' + (i + 1)} · ${d}`
   })
   return reply('🎵 AUDIO TERSIMPAN (terbaru nomor 1)\n' + lines.join('\n') + '\n\nKetik .la nomor untuk mengirim audio.')
 }
@@ -683,15 +683,15 @@ async function handleAudioDelete(sock, m, from, text) {
   const reply = (message) => sock.sendMessage(from, { text: message }, { quoted: m })
   const files = savedAudioFiles(m)
   if (!files.length) return reply('Belum ada audio tersimpan.')
-  const arg = text.trim().split(/\\s+/)[1]
-  if (arg === undefined || !/^\\d+$/.test(arg) || Number(arg) < 1 || Number(arg) > files.length) {
+  const arg = text.trim().split(/\s+/)[1]
+  if (arg === undefined || !/^\d+$/.test(arg) || Number(arg) < 1 || Number(arg) > files.length) {
     return reply('Nomor audio tidak valid. Ketik .la untuk melihat daftar, lalu .lah nomor untuk menghapus.')
   }
   const selected = files[Number(arg) - 1]
   try {
     fs.unlinkSync(selected.file)
     if (fs.existsSync(selected.file + '.json')) fs.unlinkSync(selected.file + '.json')
-    return reply('🗑️ Audio nomor ' + arg + ' berhasil dihapus. Sisa ' + (files.length - 1) + ' audio.\\nKetik .la untuk melihat daftar terbaru.')
+    return reply('🗑️ Audio nomor ' + arg + ' berhasil dihapus. Sisa ' + (files.length - 1) + ' audio.\nKetik .la untuk melihat daftar terbaru.')
   } catch (err) {
     console.error('.lah gagal:', err)
     return reply('❌ Gagal menghapus audio: ' + (err.message || err))
