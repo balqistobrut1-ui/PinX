@@ -1,0 +1,1327 @@
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  downloadMediaMessage,
+  downloadContentFromMessage,
+  fetchLatestBaileysVersion,
+  prepareWAMessageMedia,
+  generateMessageIDV2,
+  generateMessageID,
+  proto,
+} = require('@whiskeysockets/baileys')
+const pino = require('pino')
+const { spawn, execFile } = require('child_process')
+const { promisify } = require('util')
+const webpmux = require('node-webpmux')
+const crypto = require('crypto')
+const fs = require('fs')
+const path = require('path')
+
+const execFileP = promisify(execFile)
+
+const PHONE = 'ISI_NOMOR_WA_KAMU' // ganti dengan nomor WhatsApp format 62xxx tanpa +
+const PREFIXES = ['.', '!']
+const PACK_NAME = '‎ '
+const PACK_AUTHOR = '‎ '
+// Batas stiker video / audio stiker. Angka dari laporan beta WhatsApp:
+// audio stiker maks 10 detik, ukuran stiker animasi maks ~1 MB. Ubah di sini kalau WhatsApp ganti batasnya.
+const MAX_VIDEO_SEC = 10
+const MAX_STICKER_BYTES = 1_000_000
+// true = bot membalas info diagnosa tiap ada stiker masuk di chat pribadi (matikan kalau sudah tidak perlu)
+const DEBUG_STIKER = true
+
+const TMP = path.join(__dirname, 'tmp')
+fs.mkdirSync(TMP, { recursive: true })
+
+const TT_REGEX = /https?:\/\/(?:[\w-]+\.)?tiktok\.com\/\S+/i
+const X_REGEX = /https?:\/\/(?:www\.|mobile\.)?(?:x|twitter)\.com\/[^\/\s]+\/status\/(\d+)/i
+const PIN_REGEX = /https?:\/\/(?:[\w-]+\.)?(?:pinterest\.[\w.]+|pin\.it)\/\S+/i
+
+const MENU_TEXT = `╔══════════════════════╗
+     🤖  *ZENO BOT*  🤖
+╚══════════════════════╝
+
+┌─〔 🎨 *STIKER* 〕
+│ .s            ›  gambar / video → stiker
+│ .s (reply)    ›  reply media lalu ketik .s
+│ .sa           ›  reply audio (simpan), lalu gambar → stiker bersuara
+│ .a (reply)    ›  reply stiker bersuara → ambil audionya (MP3)
+│ .sj (reply)   ›  stiker bersuara → stiker biasa
+│
+├─〔 📥 *DOWNLOADER* 〕
+│ .tt <link>      ›  TikTok video / slide foto
+│ .ttaudio <link> ›  TikTok audio (MP3)
+│ .x <link>       ›  X/Twitter video, GIF, foto
+│ .pin <link>     ›  Pinterest foto / video / GIF
+│
+├─〔 ℹ️ *LAINNYA* 〕
+│ .toaudio        ›  video apa pun → audio MP3
+│ .menu           ›  tampilkan menu ini
+└──────────────────────
+
+✨ _Kirim media dengan caption .s atau reply media lalu ketik .s_
+`
+
+// ---------- helper umum ----------
+function ytdlp(args) {
+  return execFileP('yt-dlp', ['--no-warnings', '--concurrent-fragments', '4', ...args], {
+    maxBuffer: 50 * 1024 * 1024,
+  }).then((r) => r.stdout)
+}
+
+async function fetchBuffer(url, headers = {}) {
+  const res = await fetch(url, { headers })
+  if (!res.ok) throw new Error('HTTP ' + res.status)
+  return Buffer.from(await res.arrayBuffer())
+}
+
+function getMeta(html, prop) {
+  const tag = html.match(new RegExp(`<meta[^>]+property=["']${prop}["'][^>]*>`, 'i'))
+  if (!tag) return null
+  const content = tag[0].match(/content=["']([^"']+)["']/i)
+  return content ? content[1].replace(/&amp;/g, '&') : null
+}
+
+function cleanup(files) {
+  for (const f of files) if (f && fs.existsSync(f)) fs.unlinkSync(f)
+}
+
+// deteksi jenis file dari isi, bukan dari URL
+function detectKind(buf) {
+  if (!buf || buf.length < 12) return null
+  if (buf.slice(0, 3).toString() === 'GIF') return 'gif'
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'jpg'
+  if (buf[0] === 0x89 && buf.slice(1, 4).toString() === 'PNG') return 'png'
+  if (buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') return 'webp'
+  if (buf.slice(4, 8).toString() === 'ftyp') return 'mp4'
+  return null
+}
+
+// kirim media sesuai jenis aslinya (gambar / video / GIF)
+async function sendMedia(sock, from, m, buf, caption = '', forceGif = false) {
+  let kind = detectKind(buf)
+  if (!kind) throw new Error('format tidak dikenali')
+
+  if (kind === 'gif') {
+    buf = await gifToMp4(buf)
+    kind = 'mp4'
+    forceGif = true
+  }
+
+  if (kind === 'mp4') {
+    return sock.sendMessage(from, { video: buf, caption, gifPlayback: forceGif }, { quoted: m })
+  }
+  return sock.sendMessage(from, { image: buf, caption }, { quoted: m })
+}
+
+// ---------- konversi ----------
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('ffmpeg', ['-y', ...args], { stdio: 'ignore' })
+    p.on('error', reject)
+    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg exit ' + code))))
+  })
+}
+
+async function gifToMp4(buf) {
+  const inp = path.join(TMP, crypto.randomUUID() + '.gif')
+  const out = path.join(TMP, crypto.randomUUID() + '.mp4')
+  fs.writeFileSync(inp, buf)
+  try {
+    await runFfmpeg([
+      '-i', inp, '-movflags', 'faststart', '-pix_fmt', 'yuv420p',
+      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-an', out,
+    ])
+    return fs.readFileSync(out)
+  } finally {
+    cleanup([inp, out])
+  }
+}
+
+async function toWebp(inputPath, isVideo, quality = 70, fps = 15, sec = MAX_VIDEO_SEC, size = 512, level = 4, start = 0) {
+  const output = path.join(TMP, crypto.randomUUID() + '.webp')
+  // isi gambar boleh lebih kecil dari 512 (sisanya transparan), kanvas tetap 512x512
+  const vf =
+    `scale=${size}:${size}:force_original_aspect_ratio=decrease,` +
+    `format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fps}`
+  const args = [...(start > 0 ? ['-ss', String(start)] : []), '-i', inputPath, '-vf', vf, '-c:v', 'libwebp', '-lossless', '0',
+    '-q:v', String(quality), '-compression_level', String(level), '-loop', '0', '-an']
+  if (isVideo) args.push('-t', String(sec))
+  else args.push('-frames:v', '1')
+  args.push(output)
+  await runFfmpeg(args)
+  return output
+}
+
+async function addExif(webpPath) {
+  const img = new webpmux.Image()
+  await img.load(webpPath)
+  const json = {
+    'sticker-pack-id': crypto.randomUUID(),
+    'sticker-pack-name': PACK_NAME,
+    'sticker-pack-publisher': PACK_AUTHOR,
+    emojis: ['🤖'],
+  }
+  const header = Buffer.from([
+    0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x41, 0x57, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00,
+  ])
+  const jsonBuf = Buffer.from(JSON.stringify(json), 'utf8')
+  const exif = Buffer.concat([header, jsonBuf])
+  exif.writeUIntLE(jsonBuf.length, 14, 4)
+  img.exif = exif
+  return await img.save(null)
+}
+
+// ---------- stiker bersuara ----------
+// Struktur pesan (dari library lain yang sudah berhasil kirim):
+// Message.audioStickerMessage (field 134) = FutureProofMessage { message = Message {
+//   stickerMessage (field 26) = StickerMessage { ...stiker biasa..., audioMessage (field 26) } } }
+// Proto Baileys belum punya field ini, jadi di-encode manual dan ditempel lewat patch encode.
+const AUDIO_STICKER_FIELD = 134
+const STICKER_AUDIO_FIELD = 26
+
+function varint(n) {
+  const out = []
+  while (n > 0x7f) {
+    out.push((n & 0x7f) | 0x80)
+    n = Math.floor(n / 128)
+  }
+  out.push(n)
+  return Buffer.from(out)
+}
+
+function lenField(fieldNo, buf) {
+  return Buffer.concat([varint((fieldNo << 3) | 2), varint(buf.length), buf])
+}
+
+let encodePatched = false
+function patchEncodeForAudioSticker() {
+  if (encodePatched) return
+  const orig = proto.Message.encode
+  proto.Message.encode = function (msg, writer) {
+    const w = orig.call(this, msg, writer)
+    if (msg && msg.rawAudioSticker) {
+      w.uint32((AUDIO_STICKER_FIELD << 3) | 2).bytes(msg.rawAudioSticker)
+    }
+    return w
+  }
+  encodePatched = true
+}
+
+// ---- baca audio dari stiker bersuara yang MASUK ----
+// Proto Baileys tidak kenal field audio stiker, jadi saat decode field itu dibuang. Solusinya: bungkus
+// proto.Message.decode, pindai byte mentahnya, lalu simpan bytes AudioMessage di msg.stickerAudioRaw.
+// Dua jalur dicoba: (A) 134 -> 1 -> 26 -> 26, (B) stickerMessage(26) -> audioMessage(26).
+function readVarint(buf, pos, end) {
+  let val = 0
+  let mul = 1
+  while (pos < end) {
+    const b = buf[pos++]
+    val += (b & 0x7f) * mul
+    if (!(b & 0x80)) return [val, pos]
+    mul *= 128
+  }
+  return null
+}
+
+// payload (len-delimited) pertama dari fieldNo pada level paling atas; null kalau tidak ada
+function pbField(buf, start, end, fieldNo) {
+  let pos = start
+  while (pos < end) {
+    const t = readVarint(buf, pos, end)
+    if (!t) return null
+    pos = t[1]
+    const field = Math.floor(t[0] / 8)
+    const wire = t[0] % 8
+    if (wire === 0) {
+      const v = readVarint(buf, pos, end)
+      if (!v) return null
+      pos = v[1]
+    } else if (wire === 1) {
+      pos += 8
+    } else if (wire === 5) {
+      pos += 4
+    } else if (wire === 2) {
+      const l = readVarint(buf, pos, end)
+      if (!l) return null
+      pos = l[1]
+      if (pos + l[0] > end) return null
+      if (field === fieldNo) return buf.subarray(pos, pos + l[0])
+      pos += l[0]
+    } else {
+      return null
+    }
+  }
+  return null
+}
+
+// cadangan kalau struktur beda dari dugaan: cari submessage yang mimetype-nya "audio/..." (field 2).
+// Field 17 (contextInfo) dilewati supaya VN yang di-quote di dalam stiker tidak salah terambil.
+function deepFindAudio(buf, start, end, depth = 0) {
+  if (depth > 6) return null
+  let pos = start
+  while (pos < end) {
+    const t = readVarint(buf, pos, end)
+    if (!t) return null
+    pos = t[1]
+    const field = Math.floor(t[0] / 8)
+    const wire = t[0] % 8
+    if (wire === 0) {
+      const v = readVarint(buf, pos, end)
+      if (!v) return null
+      pos = v[1]
+    } else if (wire === 1) {
+      pos += 8
+    } else if (wire === 5) {
+      pos += 4
+    } else if (wire === 2) {
+      const l = readVarint(buf, pos, end)
+      if (!l) return null
+      pos = l[1]
+      const e = pos + l[0]
+      if (e > end) return null
+      if (field !== 17 && l[0] > 20) {
+        const mime = pbField(buf, pos, e, 2)
+        if (mime && mime.length >= 6 && mime.subarray(0, 6).toString() === 'audio/') return buf.subarray(pos, e)
+        const r = deepFindAudio(buf, pos, e, depth + 1)
+        if (r) return r
+      }
+      pos = e
+    } else {
+      return null
+    }
+  }
+  return null
+}
+
+// ringkasan nomor field + panjang (untuk debug), mis. "1:l120 5:l10 13:v"
+function listFields(buf, start, end) {
+  const out = []
+  let pos = start
+  while (pos < end && out.length < 40) {
+    const t = readVarint(buf, pos, end)
+    if (!t) break
+    pos = t[1]
+    const field = Math.floor(t[0] / 8)
+    const wire = t[0] % 8
+    if (wire === 0) {
+      const v = readVarint(buf, pos, end)
+      if (!v) break
+      pos = v[1]
+      out.push(field + ':v')
+    } else if (wire === 1) {
+      pos += 8
+      out.push(field + ':f64')
+    } else if (wire === 5) {
+      pos += 4
+      out.push(field + ':f32')
+    } else if (wire === 2) {
+      const l = readVarint(buf, pos, end)
+      if (!l) break
+      pos = l[1] + l[0]
+      out.push(field + ':l' + l[0])
+    } else {
+      break
+    }
+  }
+  return out.join(' ')
+}
+
+// jalur utama: A) 134 -> 1 -> 26 -> 26, B) 26 -> 26. Kalau gagal, pakai pencarian cadangan.
+function stickerParts(buf, start, end) {
+  const fp = pbField(buf, start, end, AUDIO_STICKER_FIELD)
+  let sticker = null
+  if (fp) {
+    const inner = pbField(fp, 0, fp.length, 1)
+    if (inner) sticker = pbField(inner, 0, inner.length, 26)
+  }
+  if (!sticker) sticker = pbField(buf, start, end, 26)
+  return { fp, sticker }
+}
+
+function findStickerAudio(buf, start = 0, end = buf.length) {
+  const { fp, sticker } = stickerParts(buf, start, end)
+  const exact = sticker ? pbField(sticker, 0, sticker.length, STICKER_AUDIO_FIELD) : null
+  if (exact) return exact
+  if (fp) {
+    const r = deepFindAudio(fp, 0, fp.length)
+    if (r) return r
+  }
+  return sticker ? deepFindAudio(sticker, 0, sticker.length) : null
+}
+
+// ringkasan struktur pesan stiker masuk, untuk diagnosa
+function describeSticker(buf, start, end) {
+  const { fp, sticker } = stickerParts(buf, start, end)
+  if (!fp && !sticker) return null
+  const out = ['Message{' + listFields(buf, start, end) + '}']
+  if (fp) out.push('134{' + listFields(fp, 0, fp.length) + '}')
+  if (sticker) out.push('sticker{' + listFields(sticker, 0, sticker.length) + '}')
+  return out.join(' ')
+}
+
+// pohon struktur protobuf untuk diagnosa, mis. 134{1{26{5:"image/webp" 26{2:"audio/ogg; codecs=opus" 7:l32}}}}
+function looksLikeMessage(buf, start, end) {
+  let pos = start
+  while (pos < end) {
+    const t = readVarint(buf, pos, end)
+    if (!t) return false
+    pos = t[1]
+    if (Math.floor(t[0] / 8) === 0) return false
+    const wire = t[0] % 8
+    if (wire === 0) {
+      const v = readVarint(buf, pos, end)
+      if (!v) return false
+      pos = v[1]
+    } else if (wire === 1) {
+      pos += 8
+    } else if (wire === 5) {
+      pos += 4
+    } else if (wire === 2) {
+      const l = readVarint(buf, pos, end)
+      if (!l) return false
+      pos = l[1] + l[0]
+    } else {
+      return false
+    }
+    if (pos > end) return false
+  }
+  return pos === end
+}
+
+function describeTree(buf, start, end, depth = 0) {
+  const out = []
+  let pos = start
+  while (pos < end && out.length < 30) {
+    const t = readVarint(buf, pos, end)
+    if (!t) break
+    pos = t[1]
+    const field = Math.floor(t[0] / 8)
+    const wire = t[0] % 8
+    if (wire === 0) {
+      const v = readVarint(buf, pos, end)
+      if (!v) break
+      pos = v[1]
+      out.push(field + '=' + v[0])
+    } else if (wire === 1) {
+      pos += 8
+      out.push(field + ':f64')
+    } else if (wire === 5) {
+      pos += 4
+      out.push(field + ':f32')
+    } else if (wire === 2) {
+      const l = readVarint(buf, pos, end)
+      if (!l) break
+      const s = l[1]
+      const e = s + l[0]
+      if (e > end) break
+      pos = e
+      const slice = buf.subarray(s, e)
+      if (l[0] > 0 && l[0] <= 60 && slice.every((c) => c >= 32 && c < 127)) {
+        out.push(field + ':"' + Buffer.from(slice).toString() + '"')
+      } else if (depth < 4 && l[0] > 2 && field !== 17 && looksLikeMessage(buf, s, e)) {
+        out.push(field + '{' + describeTree(buf, s, e, depth + 1) + '}')
+      } else {
+        out.push(field + ':l' + l[0])
+      }
+    } else {
+      break
+    }
+  }
+  return out.join(' ')
+}
+
+// bytes AudioMessage dari pesan stiker bersuara: hasil patch decode, field native Baileys (kalau proto-nya
+// sudah kenal), atau pindai byte mentah. Pindai mentah tidak bergantung pada nomor field pembungkusnya.
+function audioFromMessage(msg) {
+  if (!msg) return null
+  if (msg.stickerAudioRaw) return msg.stickerAudioRaw
+  try {
+    const native = msg.audioStickerMessage?.message?.stickerMessage?.audioMessage || msg.stickerMessage?.audioMessage
+    if (native) return Buffer.from(proto.Message.AudioMessage.encode(native).finish())
+  } catch {}
+  try {
+    const r = msg.pbRaw
+    if (r) {
+      const au = findStickerAudio(r, 0, r.length) || (r.includes('image/webp') ? deepFindAudio(r, 0, r.length) : null)
+      if (au) return Buffer.from(au)
+    }
+  } catch {}
+  return null
+}
+
+// audio stiker yang pernah masuk, per id pesan. Disimpan juga ke disk, supaya tetap ada setelah bot
+// di-restart (pesan yang di-quote biasanya tidak membawa audionya)
+const STK_RAW_DIR = path.join(__dirname, 'saved_audio', 'stk_raw')
+fs.mkdirSync(STK_RAW_DIR, { recursive: true })
+const stickerAudioCache = new Map()
+const stkFile = (id) => path.join(STK_RAW_DIR, String(id).replace(/[^\w.-]/g, '_') + '.bin')
+let stkWrites = 0
+
+function pruneStickerRaw(max = 500) {
+  if (++stkWrites % 50 !== 0) return
+  try {
+    const files = fs.readdirSync(STK_RAW_DIR)
+      .map((f) => ({ f, t: fs.statSync(path.join(STK_RAW_DIR, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t)
+    for (const x of files.slice(max)) fs.unlinkSync(path.join(STK_RAW_DIR, x.f))
+  } catch {}
+}
+
+function cacheStickerAudio(id, raw) {
+  if (!id || !raw) return
+  stickerAudioCache.set(id, raw)
+  if (stickerAudioCache.size > 200) stickerAudioCache.delete(stickerAudioCache.keys().next().value)
+  try {
+    fs.writeFileSync(stkFile(id), raw)
+    pruneStickerRaw()
+  } catch {}
+}
+
+function getCachedStickerAudio(id) {
+  if (!id) return null
+  const hit = stickerAudioCache.get(id)
+  if (hit) return hit
+  try {
+    const f = stkFile(id)
+    if (fs.existsSync(f)) {
+      const raw = fs.readFileSync(f)
+      stickerAudioCache.set(id, raw)
+      return raw
+    }
+  } catch {}
+  return null
+}
+
+let decodePatched = false
+function patchDecodeForAudioSticker() {
+  if (decodePatched) return
+  const orig = proto.Message.decode
+  proto.Message.decode = function (reader, length, ...rest) {
+    let buf = reader
+    let start = 0
+    let end = length === undefined ? reader && reader.length : length
+    if (reader && reader.buf && typeof reader.pos === 'number') {
+      buf = reader.buf
+      start = reader.pos
+      end = length === undefined ? reader.len : reader.pos + length
+    }
+    const msg = orig.call(this, reader, length, ...rest)
+    try {
+      if (buf && buf.buffer instanceof ArrayBuffer && msg) {
+        Object.defineProperty(msg, 'pbRaw', { value: Buffer.from(buf.buffer, buf.byteOffset + start, end - start), enumerable: false })
+      }
+    } catch {}
+    try {
+      if (buf && msg) {
+        const dump = describeSticker(buf, start, end)
+        if (dump) {
+          Object.defineProperty(msg, 'stickerDump', { value: dump, enumerable: false })
+          const au = findStickerAudio(buf, start, end)
+          if (au) Object.defineProperty(msg, 'stickerAudioRaw', { value: Buffer.from(au), enumerable: false })
+        }
+      }
+    } catch {}
+    return msg
+  }
+  decodePatched = true
+}
+
+async function hasAudioStream(file) {
+  try {
+    const { stdout } = await execFileP('ffprobe', [
+      '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file,
+    ])
+    return stdout.trim().length > 0
+  } catch {
+    return false
+  }
+}
+
+// sisi terpanjang video (px); 0 kalau gagal dibaca
+async function videoMaxSide(file) {
+  try {
+    const { stdout } = await execFileP('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', file,
+    ])
+    return Math.max(...stdout.trim().split(',').map(Number)) || 0
+  } catch {
+    return 0
+  }
+}
+
+// ambil audio dari video -> OGG Opus (opsi ffmpeg ini wajib, kalau tidak audionya tidak bisa diputar)
+async function extractAudio(inputPath, sec) {
+  const out = path.join(TMP, crypto.randomUUID() + '.ogg')
+  await runFfmpeg([
+    '-i', inputPath, '-vn', '-t', String(sec),
+    '-c:a', 'libopus', '-ac', '1', '-ar', '48000',
+    '-vbr', 'on', '-compression_level', '10', '-frame_duration', '20',
+    '-avoid_negative_ts', 'make_zero', out,
+  ])
+  return out
+}
+
+async function sendSoundSticker(sock, from, m, webpBuf, audioPath, sec, animated = true) {
+  patchEncodeForAudioSticker()
+  const upload = sock.waUploadToServer
+
+  const st = await prepareWAMessageMedia({ sticker: webpBuf }, { upload })
+  const au = await prepareWAMessageMedia(
+    { audio: fs.readFileSync(audioPath), mimetype: 'audio/ogg; codecs=opus', ptt: false, seconds: sec },
+    { upload }
+  )
+  const stickerMsg = st.stickerMessage
+  const audioMsg = au.audioMessage
+  stickerMsg.isAnimated = animated
+  stickerMsg.contextInfo = {
+    stanzaId: m.key.id,
+    participant: m.key.participant || m.key.remoteJid,
+    quotedMessage: m.message,
+  }
+
+  const stickerBytes = Buffer.from(proto.Message.StickerMessage.encode(stickerMsg).finish())
+  const audioBytes = Buffer.from(proto.Message.AudioMessage.encode(audioMsg).finish())
+  const stickerWithAudio = Buffer.concat([stickerBytes, lenField(STICKER_AUDIO_FIELD, audioBytes)])
+  const innerMessage = lenField(26, stickerWithAudio) // Message.stickerMessage = 26
+  const futureProof = lenField(1, innerMessage) // FutureProofMessage.message = 1
+
+  const messageId = (generateMessageIDV2 || generateMessageID)(sock.user?.id)
+  await sock.relayMessage(from, { rawAudioSticker: futureProof }, { messageId })
+}
+
+// ---------- .sa: simpan audio, lalu gambar + audio -> stiker bersuara ----------
+const AUDIO_DIR = path.join(__dirname, 'saved_audio')
+fs.mkdirSync(AUDIO_DIR, { recursive: true })
+const MAX_AUDIO_SEC = 10
+
+// satu slot audio per pengirim; tetap tersimpan sampai diganti audio baru
+function savedAudioPath(m) {
+  const who = m.key.participant || m.key.remoteJid
+  return path.join(AUDIO_DIR, who.replace(/[^\w.-]/g, '_') + '.ogg')
+}
+
+async function mediaDuration(file) {
+  try {
+    const { stdout } = await execFileP('ffprobe', [
+      '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file,
+    ])
+    return parseFloat(stdout) || 0
+  } catch {
+    return 0
+  }
+}
+
+async function handleSa(sock, m, from, msg) {
+  const reply = (text) => sock.sendMessage(from, { text }, { quoted: m })
+  const ctx = msg.extendedTextMessage?.contextInfo
+  let mediaMsg = null
+  if (msg.imageMessage) {
+    mediaMsg = m
+  } else if (ctx?.quotedMessage) {
+    mediaMsg = {
+      key: { remoteJid: from, id: ctx.stanzaId, participant: ctx.participant, fromMe: false },
+      message: ctx.quotedMessage,
+    }
+  }
+
+  const target = mediaMsg?.message
+  const isAudio = !!target?.audioMessage
+  const isImage = !!target?.imageMessage
+  const isSticker = !!target?.stickerMessage
+  const isVisual = isImage || isSticker
+  if (!isAudio && !isVisual) {
+    return reply(
+      'Cara pakai .sa:\n' +
+      '1. Reply audio/VN dengan .sa (audio disimpan)\n' +
+      '2. Reply gambar atau stiker biasa tanpa suara dengan .sa'
+    )
+  }
+
+  const saved = savedAudioPath(m)
+  if (isVisual && !fs.existsSync(saved)) {
+    return reply('Belum ada audio tersimpan. Reply audio/VN dengan .sa dulu.')
+  }
+
+  let inputPath, webpPath, tmpAudio
+  try {
+    const buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
+      reuploadRequest: sock.updateMediaMessage,
+    })
+
+    if (isAudio) {
+      inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
+      fs.writeFileSync(inputPath, buffer)
+      tmpAudio = await extractAudio(inputPath, MAX_AUDIO_SEC)
+      fs.copyFileSync(tmpAudio, saved)
+      const d = await mediaDuration(saved)
+      return reply(`✅ Audio disimpan, ${d.toFixed(1)} detik.\nSekarang reply gambar atau stiker biasa tanpa suara dengan .sa.`)
+    }
+
+    await reply('⏳ Bikin stiker bersuara...')
+    inputPath = path.join(TMP, crypto.randomUUID() + (isSticker ? '.webp' : '.jpg'))
+    fs.writeFileSync(inputPath, buffer)
+    webpPath = await toWebp(inputPath, false)
+    const finalBuf = await addExif(webpPath)
+    const sec = Math.min(MAX_AUDIO_SEC, Math.max(1, Math.round(await mediaDuration(saved))))
+    await sendSoundSticker(sock, from, m, finalBuf, saved, sec, false)
+  } catch (err) {
+    console.error('.sa gagal:', err)
+    await reply(isAudio ? '❌ Gagal menyimpan audio' : '❌ Gagal bikin stiker bersuara')
+  } finally {
+    cleanup([inputPath, webpPath, tmpAudio])
+  }
+}
+
+// ---------- .toaudio: video apa pun -> file audio MP3 ----------
+async function videoToMp3(inputPath) {
+  const out = path.join(TMP, crypto.randomUUID() + '.mp3')
+  await runFfmpeg(['-i', inputPath, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', out])
+  return out
+}
+
+// video biasa, video bulat (video note), atau video yang dikirim sebagai dokumen
+function pickVideo(message) {
+  if (!message) return null
+  if (message.videoMessage) return message.videoMessage
+  if (message.ptvMessage) return message.ptvMessage
+  if (message.documentMessage?.mimetype?.startsWith('video/')) return message.documentMessage
+  return null
+}
+
+async function handleToAudio(sock, m, from, msg) {
+  const reply = (text) => sock.sendMessage(from, { text }, { quoted: m })
+  const ctx = msg.extendedTextMessage?.contextInfo
+  let mediaMsg = null
+  if (pickVideo(msg)) {
+    mediaMsg = m
+  } else if (pickVideo(ctx?.quotedMessage)) {
+    mediaMsg = {
+      key: { remoteJid: from, id: ctx.stanzaId, participant: ctx.participant, fromMe: false },
+      message: ctx.quotedMessage,
+    }
+  }
+  if (!mediaMsg) {
+    return reply('Kirim video dengan caption .toaudio, atau reply video dengan .toaudio')
+  }
+
+  let inputPath, mp3Path
+  try {
+    await reply('⏳ Ambil audio...')
+    const buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
+      reuploadRequest: sock.updateMediaMessage,
+    })
+    inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
+    fs.writeFileSync(inputPath, buffer)
+
+    if (!(await hasAudioStream(inputPath))) {
+      return reply('Video ini tidak punya suara.')
+    }
+    mp3Path = await videoToMp3(inputPath)
+    await sock.sendMessage(from, { audio: fs.readFileSync(mp3Path), mimetype: 'audio/mpeg' }, { quoted: m })
+  } catch (err) {
+    console.error('.toaudio gagal:', err)
+    await reply('❌ Gagal ambil audio dari video')
+  } finally {
+    cleanup([inputPath, mp3Path])
+  }
+}
+
+// ---------- .a: reply stiker bersuara -> audio MP3 ----------
+// unduh audio stiker. Kalau dekripsi sebagai audio gagal / hasilnya bukan audio, coba kunci media lain
+async function downloadStickerAudio(sock, audioMsg, key) {
+  const isAudio = async (buf) => {
+    const f = path.join(TMP, crypto.randomUUID() + '.bin')
+    fs.writeFileSync(f, buf)
+    try {
+      return await hasAudioStream(f)
+    } finally {
+      cleanup([f])
+    }
+  }
+  let firstErr = null
+  try {
+    const buf = await downloadMediaMessage({ key, message: { audioMessage: audioMsg } }, 'buffer', {}, {
+      reuploadRequest: sock.updateMediaMessage,
+    })
+    if (await isAudio(buf)) return buf
+    console.error('[.a] hasil unduh bukan audio, coba kunci media lain')
+  } catch (err) {
+    firstErr = err
+    console.error('[.a] unduh sebagai audio gagal:', err.message)
+  }
+  if (typeof downloadContentFromMessage === 'function') {
+    for (const type of ['sticker', 'image']) {
+      try {
+        const stream = await downloadContentFromMessage(audioMsg, type)
+        const chunks = []
+        for await (const c of stream) chunks.push(c)
+        const buf = Buffer.concat(chunks)
+        if (await isAudio(buf)) return buf
+      } catch (err) {
+        console.error(`[.a] unduh sebagai ${type} gagal:`, err.message)
+      }
+    }
+  }
+  throw firstErr || new Error('audio stiker tidak bisa diunduh/didekripsi')
+}
+
+async function handleStickerAudio(sock, m, from, msg) {
+  const reply = (text) => sock.sendMessage(from, { text }, { quoted: m })
+  const ctx = msg.extendedTextMessage?.contextInfo
+  const q = ctx?.quotedMessage
+  if (!q) return reply('Reply stiker bersuara dengan .a')
+
+  // audio dari pesan yang di-quote, atau dari arsip saat stikernya dulu masuk ke bot
+  const raw = audioFromMessage(q) || getCachedStickerAudio(ctx.stanzaId)
+  const looksSticker = q.stickerMessage || q.audioStickerMessage || (q.pbRaw && q.pbRaw.includes('image/webp'))
+  if (!raw && !looksSticker) return reply('Reply stiker bersuara dengan .a')
+  if (!raw) {
+    const tree = q.pbRaw ? describeTree(q.pbRaw, 0, q.pbRaw.length) : Object.keys(q).join(', ')
+    console.log('[.a] audio tidak ketemu di quote. struktur:', tree)
+    return reply(
+      '❌ Audio stiker ini tidak terbaca.\n' +
+      'Kalau stikernya memang bersuara: kirim / forward stikernya ke bot dulu (supaya audionya tersimpan), ' +
+      'lalu reply stiker itu dengan .a\n\nStruktur: ' + tree.slice(0, 500)
+    )
+  }
+  cacheStickerAudio(ctx.stanzaId, raw)
+
+  let inputPath, mp3Path
+  try {
+    await reply('⏳ Ambil audio stiker...')
+    const audioMsg = proto.Message.AudioMessage.decode(raw)
+    const buffer = await downloadStickerAudio(sock, audioMsg, {
+      remoteJid: from, id: ctx.stanzaId, participant: ctx.participant, fromMe: false,
+    })
+    inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
+    fs.writeFileSync(inputPath, buffer)
+    mp3Path = await videoToMp3(inputPath)
+    await sock.sendMessage(from, { audio: fs.readFileSync(mp3Path), mimetype: 'audio/mpeg' }, { quoted: m })
+  } catch (err) {
+    console.error('.a gagal:', err)
+    await reply('❌ Gagal ambil audio dari stiker')
+  } finally {
+    cleanup([inputPath, mp3Path])
+  }
+}
+
+// ---------- .sj: reply stiker bersuara -> stiker biasa ----------
+async function handleStickerJpeg(sock, m, from, msg) {
+  const reply = (text) => sock.sendMessage(from, { text }, { quoted: m })
+  const ctx = msg.extendedTextMessage?.contextInfo
+  const q = ctx?.quotedMessage
+  if (!q) return reply('Reply stiker bersuara dengan .sj')
+
+  let stickerMsg = q.stickerMessage || q.audioStickerMessage?.message?.stickerMessage || null
+  if (!stickerMsg && q.pbRaw) {
+    try {
+      const parts = stickerParts(q.pbRaw, 0, q.pbRaw.length)
+      if (parts.sticker) stickerMsg = proto.Message.StickerMessage.decode(parts.sticker)
+    } catch (err) {
+      console.error('[.sj] gagal membaca data stiker:', err.message)
+    }
+  }
+  if (!stickerMsg) return reply('❌ Data gambar stiker tidak terbaca. Pastikan reply langsung ke stiker bersuara.')
+
+  try {
+    await reply('⏳ Mengambil gambar stiker...')
+    const quotedMsg = {
+      key: {
+        remoteJid: from,
+        id: ctx.stanzaId,
+        participant: ctx.participant,
+        fromMe: false,
+      },
+      message: { stickerMessage: stickerMsg },
+    }
+    const webp = await downloadMediaMessage(quotedMsg, 'buffer', {}, {
+      reuploadRequest: sock.updateMediaMessage,
+    })
+    if (!webp || !webp.length) throw new Error('media stiker kosong')
+    await sock.sendMessage(from, { sticker: webp }, { quoted: m })
+  } catch (err) {
+    console.error('.sj gagal:', err)
+    await reply('❌ Gagal mengambil gambar stiker. Coba forward stiker itu ke bot, lalu reply dengan .sj.')
+  }
+}
+
+// ---------- stiker ----------
+async function handleSticker(sock, m, from, msg) {
+  const quoted = msg.extendedTextMessage?.contextInfo?.quotedMessage
+  let mediaMsg = null
+
+  if (msg.imageMessage || msg.videoMessage) {
+    mediaMsg = m
+  } else if (quoted) {
+    mediaMsg = {
+      key: {
+        remoteJid: from,
+        id: msg.extendedTextMessage.contextInfo.stanzaId,
+        participant: msg.extendedTextMessage.contextInfo.participant,
+        fromMe: false,
+      },
+      message: quoted,
+    }
+  }
+
+  const target = mediaMsg?.message
+  const isImage = !!target?.imageMessage
+  const isVideo = !!target?.videoMessage
+  if (!isImage && !isVideo) {
+    return sock.sendMessage(from, { text: 'Kirim/reply gambar atau video dengan .s' }, { quoted: m })
+  }
+
+  let inputPath, webpPath, audioPath, smallPath
+  try {
+    await sock.sendMessage(from, { text: '⏳ Bikin stiker...' }, { quoted: m })
+    const buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
+      reuploadRequest: sock.updateMediaMessage,
+    })
+    const ext = isVideo ? 'mp4' : 'jpg'
+    inputPath = path.join(TMP, crypto.randomUUID() + '.' + ext)
+    fs.writeFileSync(inputPath, buffer)
+
+    // durasi: pakai durasi asli video, dibatasi MAX_VIDEO_SEC
+    let sec = isVideo ? Math.max(1, Math.min(Math.round(target.videoMessage.seconds || MAX_VIDEO_SEC), MAX_VIDEO_SEC)) : 0
+
+    // Video besar (mis. 1080p) dikecilkan sekali di awal, supaya estimasi dan encode berikutnya
+    // tidak perlu membaca ulang video besar berkali-kali. Audio tetap diambil dari video asli.
+    let webpSrc = inputPath
+    if (isVideo && (await videoMaxSide(inputPath)) > 640) {
+      try {
+        smallPath = path.join(TMP, crypto.randomUUID() + '.mp4')
+        await runFfmpeg([
+          '-i', inputPath, '-t', String(sec), '-an',
+          '-vf', 'scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15',
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-pix_fmt', 'yuv420p', smallPath,
+        ])
+        webpSrc = smallPath
+      } catch (err) {
+        console.error('Pre-shrink gagal, pakai video asli:', err.message)
+        webpSrc = inputPath
+      }
+    }
+
+    // Pilih setelan lewat estimasi dari 3 potongan pendek (awal, tengah, akhir), supaya adil untuk
+    // video yang makin berat di akhir. Isi gambar selalu penuh 512 px; yang diturunkan duluan adalah
+    // kualitas dan fps. Durasi tidak pernah dikurangi: video lebih panjang dari batas WhatsApp
+    // langsung diproses dari awal sampai batas itu, tanpa ditolak dan tanpa pesan apa pun.
+    const ladder = isVideo
+      ? [[70, 15, 512], [50, 15, 512], [40, 12, 512], [30, 10, 512], [20, 10, 512],
+         [20, 8, 512], [15, 8, 512], [10, 8, 512], [15, 6, 512]]
+      : [[70, 15, 512]]
+    let lvIdx = 0
+    if (isVideo) {
+      const c = Math.min(0.8, sec / 3)
+      const starts = [0, Math.max(0, (sec - c) / 2), Math.max(0, sec - c)]
+      const estimate = async (lv) => {
+        let total = 0
+        for (const st of starts) {
+          const p = await toWebp(webpSrc, true, lv[0], lv[1], c, lv[2], 2, st)
+          total += fs.statSync(p).size
+          cleanup([p])
+        }
+        return (total / (c * starts.length)) * sec
+      }
+      // binary search: setelan berkualitas tertinggi yang estimasinya muat
+      let lo = 0
+      let hi = ladder.length - 1
+      let found = -1
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1
+        const est = await estimate(ladder[mid])
+        if (est <= MAX_STICKER_BYTES * 0.9) { found = mid; hi = mid - 1 } else { lo = mid + 1 }
+      }
+      // kalau semua setelan masih kebesaran, pakai yang terendah (durasi tetap utuh)
+      lvIdx = found >= 0 ? found : ladder.length - 1
+    }
+    let [q, fps, size] = ladder[lvIdx]
+
+    webpPath = await toWebp(webpSrc, isVideo, q, fps, sec, size)
+    let finalBuf = await addExif(webpPath)
+
+    // jaring pengaman 1: estimasi meleset -> turunkan kualitas satu tingkat (durasi tetap)
+    while (isVideo && finalBuf.length > MAX_STICKER_BYTES && lvIdx < ladder.length - 1) {
+      lvIdx++
+      ;[q, fps, size] = ladder[lvIdx]
+      cleanup([webpPath])
+      webpPath = await toWebp(webpSrc, isVideo, q, fps, sec, size)
+      finalBuf = await addExif(webpPath)
+    }
+
+    // jaring pengaman 2: usaha terakhir (isi gambar & fps dikecilkan). Kalau tetap besar, stiker
+    // tetap dikirim apa adanya, durasi tidak dipotong dan tidak gagal gara-gara ukuran.
+    if (isVideo && finalBuf.length > MAX_STICKER_BYTES) {
+      cleanup([webpPath])
+      ;[q, fps, size] = [10, 6, 400]
+      webpPath = await toWebp(webpSrc, isVideo, q, fps, sec, size)
+      finalBuf = await addExif(webpPath)
+    }
+    if (finalBuf.length > MAX_STICKER_BYTES) {
+      console.warn(`[STIKER] masih ${finalBuf.length}B (di atas batas ${MAX_STICKER_BYTES}B), tetap dikirim`)
+    }
+    if (isVideo) console.log(`[STIKER] durasi=${sec}s q=${q} fps=${fps} ukuran=${finalBuf.length}B`)
+
+    // video bersuara -> kirim sebagai stiker bersuara; kalau gagal, jatuh ke stiker biasa
+    if (isVideo && (await hasAudioStream(inputPath))) {
+      try {
+        audioPath = await extractAudio(inputPath, sec)
+        await sendSoundSticker(sock, from, m, finalBuf, audioPath, sec)
+        return
+      } catch (err) {
+        console.error('Stiker bersuara gagal, kirim stiker biasa:', err)
+        await sock.sendMessage(from, { text: '⚠️ Stiker bersuara gagal, dikirim tanpa suara.' }, { quoted: m })
+      }
+    }
+
+    await sock.sendMessage(from, { sticker: finalBuf }, { quoted: m })
+  } catch (err) {
+    console.error('Gagal bikin stiker:', err)
+    await sock.sendMessage(from, { text: '❌ Gagal bikin stiker' }, { quoted: m })
+  } finally {
+    cleanup([inputPath, webpPath, audioPath, smallPath])
+  }
+}
+
+// ---------- TikTok ----------
+async function handleTikTok(sock, m, from, text, audioOnly) {
+  const match = text.match(TT_REGEX)
+  if (!match) {
+    return sock.sendMessage(from, { text: 'Kirim linknya juga, contoh: .tt https://vt.tiktok.com/xxxx' }, { quoted: m })
+  }
+
+  const url = match[0]
+  const base = path.join(TMP, crypto.randomUUID())
+  const files = []
+
+  try {
+    await sock.sendMessage(from, { text: '⏳ Lagi download...' }, { quoted: m })
+
+    if (audioOnly) {
+      await ytdlp(['-x', '--audio-format', 'mp3', '-o', base + '.%(ext)s', url])
+      files.push(base + '.mp3')
+      await sock.sendMessage(from, { audio: fs.readFileSync(base + '.mp3'), mimetype: 'audio/mpeg' }, { quoted: m })
+      return
+    }
+
+    // coba video langsung (satu kali request, judul dicetak sekalian)
+    try {
+      const out = await ytdlp(['--print', '%(title)s', '--no-simulate', '-f', 'mp4/best', '-o', base + '.mp4', url])
+      files.push(base + '.mp4')
+      const caption = out.trim().split('\n')[0] || ''
+      await sock.sendMessage(from, { video: fs.readFileSync(base + '.mp4'), caption }, { quoted: m })
+      return
+    } catch {}
+
+    // fallback: postingan foto / slide
+    const info = JSON.parse(await ytdlp(['-J', url]))
+    const images = (info.entries || []).map((e) => e.url || e.thumbnail).filter(Boolean)
+    if (!images.length) throw new Error('tidak ada media')
+
+    for (let i = 0; i < images.length; i++) {
+      const buf = await fetchBuffer(images[i])
+      await sendMedia(sock, from, m, buf, i === 0 ? info.title || '' : '')
+    }
+  } catch (err) {
+    console.error('TikTok error:', err)
+    await sock.sendMessage(from, { text: '❌ Gagal download TikTok. Pastikan link publik dan yt-dlp sudah update.' }, { quoted: m })
+  } finally {
+    cleanup(files)
+  }
+}
+
+// ---------- X / Twitter ----------
+async function handleX(sock, m, from, text) {
+  const match = text.match(X_REGEX)
+  if (!match) {
+    return sock.sendMessage(from, { text: 'Kirim linknya juga, contoh: .x https://x.com/user/status/123' }, { quoted: m })
+  }
+
+  try {
+    await sock.sendMessage(from, { text: '⏳ Lagi ambil postingan X...' }, { quoted: m })
+
+    const res = await fetch(`https://api.fxtwitter.com/status/${match[1]}`, {
+      headers: { 'User-Agent': 'ZenoBot/1.0' },
+    })
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    const tweet = (await res.json()).tweet
+    if (!tweet) throw new Error('postingan tidak ditemukan')
+
+    const items = tweet.media?.all || []
+    if (!items.length) {
+      return sock.sendMessage(from, { text: 'Postingan ini tidak punya video, GIF, atau gambar.' }, { quoted: m })
+    }
+
+    const caption = (tweet.text || '').slice(0, 1000)
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i]
+      const buf = await fetchBuffer(item.url)
+      await sendMedia(sock, from, m, buf, i === 0 ? caption : '', item.type === 'gif')
+    }
+  } catch (err) {
+    console.error('X error:', err)
+    await sock.sendMessage(from, { text: '❌ Gagal download dari X. Pastikan postingannya publik.' }, { quoted: m })
+  }
+}
+
+// ---------- Pinterest ----------
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+
+// cari objek pin utama (id cocok) di JSON halaman, supaya tidak salah ambil pin "terkait"
+function findPinNode(node, pinId, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 30) return null
+  if (!Array.isArray(node) && String(node.id) === pinId && JSON.stringify(node).includes('pinimg')) return node
+  for (const v of Array.isArray(node) ? node : Object.values(node)) {
+    const r = findPinNode(v, pinId, depth + 1)
+    if (r) return r
+  }
+  return null
+}
+
+// baca halaman pin -> { caption, gif, mp4, images[] }
+async function readPinPage(url) {
+  const res = await fetch(url, { headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' } })
+  if (!res.ok) throw new Error('HTTP ' + res.status)
+  const html = await res.text()
+  const pinId = (res.url.match(/\/pin\/(\d+)/) || html.match(/\/pin\/(\d+)/))?.[1]
+
+  let scope = ''
+  if (pinId) {
+    for (const sc of html.matchAll(/<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/g)) {
+      try {
+        const node = findPinNode(JSON.parse(sc[1]), pinId)
+        if (node) { scope = JSON.stringify(node); break }
+      } catch {}
+    }
+  }
+  const find = (re) => scope.match(re)?.[0] || null
+
+  const og = getMeta(html, 'og:image')
+  const images = [
+    find(/https:\/\/i\.pinimg\.com\/originals\/[^"\\\s]+\.(?:jpg|jpeg|png|webp)/),
+    og && og.replace(/pinimg\.com\/\d+x\//, 'pinimg.com/originals/'),
+    og,
+  ].filter((v, i, a) => v && a.indexOf(v) === i)
+
+  return {
+    caption: getMeta(html, 'og:title') || '',
+    gif: find(/https:\/\/i\.pinimg\.com\/[^"\\\s]+\.gif/),
+    mp4: find(/https:\/\/v\d*\.pinimg\.com\/[^"\\\s]+\.mp4/),
+    images,
+  }
+}
+
+async function handlePinterest(sock, m, from, text) {
+  const match = text.match(PIN_REGEX)
+  if (!match) {
+    return sock.sendMessage(from, { text: 'Kirim linknya juga, contoh: .pin https://pin.it/xxxx' }, { quoted: m })
+  }
+
+  const url = match[0]
+  const base = path.join(TMP, crypto.randomUUID())
+  const prefix = path.basename(base) + '.'
+
+  // coba tiap URL sampai ada yang berhasil diunduh & dikirim
+  const sendFrom = async (urls, caption, asGif = false) => {
+    for (const u of urls) {
+      try {
+        await sendMedia(sock, from, m, await fetchBuffer(u), caption, asGif)
+        return true
+      } catch (err) {
+        console.error('[PIN] gagal ambil', u, '-', err.message)
+      }
+    }
+    return false
+  }
+
+  try {
+    await sock.sendMessage(from, { text: '⏳ Lagi ambil pin...' }, { quoted: m })
+
+    const page = await readPinPage(url).catch((err) => {
+      console.error('[PIN] baca halaman gagal:', err.message)
+      return null
+    })
+    const caption = page?.caption || ''
+
+    // 1. GIF dulu (supaya tetap animasi GIF, bukan video biasa)
+    if (page?.gif && (await sendFrom([page.gif], caption, true))) return
+
+    // 2. video lewat yt-dlp
+    try {
+      const out = await ytdlp(['--print', '%(title)s', '--no-simulate', '-f', 'mp4/best', '-o', base + '.%(ext)s', url])
+      const got = fs.readdirSync(TMP).filter((f) => f.startsWith(prefix))
+      if (got.length) {
+        const buf = fs.readFileSync(path.join(TMP, got[0]))
+        if (detectKind(buf)) {
+          const title = out.trim().split('\n')[0]
+          await sendMedia(sock, from, m, buf, title && title !== 'NA' ? title : caption)
+          return
+        }
+      }
+    } catch (err) {
+      console.error('[PIN] yt-dlp gagal:', err.message.split('\n')[0])
+    }
+
+    // 3. mp4 langsung dari halaman, 4. foto (kualitas asli dulu)
+    if (page?.mp4 && (await sendFrom([page.mp4], caption))) return
+    if (page && (await sendFrom(page.images, caption))) return
+
+    throw new Error('media tidak ditemukan')
+  } catch (err) {
+    console.error('Pinterest error:', err)
+    await sock.sendMessage(from, { text: '❌ Gagal download dari Pinterest. Pastikan link pin-nya publik.' }, { quoted: m })
+  } finally {
+    cleanup(fs.readdirSync(TMP).filter((f) => f.startsWith(prefix)).map((f) => path.join(TMP, f)))
+  }
+}
+
+// ---------- bot ----------
+let reconnectTries = 0
+
+async function start() {
+  patchDecodeForAudioSticker()
+  const { state, saveCreds } = await useMultiFileAuthState('auth')
+
+  // pakai versi WhatsApp Web terbaru; kalau gagal diambil, pakai bawaan Baileys
+  let version
+  try {
+    if (typeof fetchLatestBaileysVersion === 'function') version = (await fetchLatestBaileysVersion()).version
+  } catch (err) {
+    console.log('⚠️ Gagal ambil versi WhatsApp terbaru, pakai bawaan:', err.message)
+  }
+
+  const sock = makeWASocket({
+    auth: state,
+    ...(version ? { version } : {}),
+    logger: pino({ level: 'silent' }),
+    printQRInTerminal: false,
+  })
+  let closed = false
+
+  sock.ev.on('creds.update', saveCreds)
+
+  if (!sock.authState.creds.registered) {
+    setTimeout(async () => {
+      if (closed) return
+      try {
+        const code = await sock.requestPairingCode(PHONE)
+        console.log('\nKODE PAIRING:', code, '\n')
+      } catch (err) {
+        console.log('⚠️ Gagal minta kode pairing:', err.message)
+      }
+    }, 3000)
+  }
+
+  sock.ev.on('connection.update', ({ connection, lastDisconnect }) => {
+    if (connection === 'open') {
+      reconnectTries = 0
+      console.log('✅ Bot tersambung')
+    }
+    if (connection === 'close') {
+      closed = true
+      const err = lastDisconnect?.error
+      const code = err?.output?.statusCode ?? err?.statusCode ?? err?.data?.statusCode
+      const detail = err?.output?.payload?.message || err?.message || 'tanpa keterangan'
+      console.log(`🔌 Terputus (kode ${code ?? '?'}): ${detail}`)
+
+      // 401 = loggedOut. Jangan hapus auth otomatis; kredensial perlu diamankan
+      // sebelum pengguna memutuskan untuk menautkan ulang perangkat.
+      if (code === DisconnectReason.loggedOut || code === 401) {
+        console.log('❌ WhatsApp menolak sesi (401 / loggedOut). Bot berhenti agar tidak reconnect terus.')
+        console.log('ℹ️ Folder auth tidak dihapus. Backup dulu, lalu tautkan ulang perangkat jika diperlukan.')
+        return
+      }
+      if (code === DisconnectReason.connectionReplaced) {
+        console.log('⚠️ Sesi ini sedang dipakai proses lain (mis. bot yang sama masih jalan di sesi Termux lain). ' +
+          'Matikan semuanya dengan "pkill node", lalu jalankan sekali saja.')
+        return
+      }
+      if (code === 405) {
+        console.log('⚠️ WhatsApp menolak koneksi (405). Ini tidak otomatis berarti sesi logout.')
+        console.log('ℹ️ Periksa versi Baileys dengan: npm list @whiskeysockets/baileys')
+        return
+      }
+      if (code === DisconnectReason.badSession) {
+        console.log('⚠️ Sesi rusak (500). Hapus folder auth lalu jalankan ulang, lalu pairing lagi.')
+        return
+      }
+
+      // jeda bertahap (2, 4, 8 ... maks 30 detik) supaya tidak berputar cepat tanpa henti
+      const wait = code === DisconnectReason.restartRequired ? 500 : Math.min(30000, 2000 * 2 ** reconnectTries++)
+      console.log(`🔄 Reconnect dalam ${Math.round(wait / 1000)} detik...`)
+      setTimeout(() => start().catch((e) => console.error('start gagal:', e)), wait)
+    }
+  })
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return
+    const m = messages[0]
+    if (!m?.message || m.key.fromMe) return
+
+    const from = m.key.remoteJid
+    const msg = m.message
+
+    // ---- stiker masuk: arsipkan audionya (dipakai .a). Info diagnosa hanya dibalas di chat pribadi
+    // dan hanya kalau DEBUG_STIKER aktif ----
+    const bare = Object.keys(msg).every((k) => k === 'messageContextInfo' || k === 'senderKeyDistributionMessage')
+    const unknownSound = bare && msg.pbRaw && msg.pbRaw.includes('image/webp') && msg.pbRaw.includes('audio/')
+    if (msg.stickerMessage || msg.stickerAudioRaw || msg.stickerDump || unknownSound) {
+      try {
+        const raw = audioFromMessage(msg)
+        if (raw) cacheStickerAudio(m.key.id, raw)
+        const tree = msg.pbRaw ? describeTree(msg.pbRaw, 0, msg.pbRaw.length) : (msg.stickerDump || '(tidak terbaca)')
+        console.log('\n[STIKER MASUK] audio:', raw ? raw.length + ' byte' : 'tidak ada', '\nstruktur:', tree)
+        if (DEBUG_STIKER && !from.endsWith('@g.us')) {
+          await sock.sendMessage(from, {
+            text:
+              `📋 Stiker masuk\n` +
+              `Audio: ${raw ? '✅ ada (' + raw.length + ' byte), tersimpan untuk .a' : '❌ tidak terdeteksi'}\n` +
+              `Struktur: ${tree.slice(0, 700)}`,
+          }, { quoted: m })
+        }
+      } catch (err) {
+        console.error('[STIKER MASUK] gagal:', err)
+      }
+      return
+    }
+
+    const text = (
+      msg.conversation ||
+      msg.extendedTextMessage?.text ||
+      msg.imageMessage?.caption ||
+      msg.videoMessage?.caption ||
+      msg.documentMessage?.caption ||
+      ''
+    ).trim()
+
+    if (!PREFIXES.includes(text[0])) return
+    const cmd = text.slice(1).split(/\s+/)[0].toLowerCase()
+
+    if (cmd === 's' || cmd === 'stiker' || cmd === 'sticker') {
+      await handleSticker(sock, m, from, msg)
+    } else if (cmd === 'sa') {
+      await handleSa(sock, m, from, msg)
+    } else if (cmd === 'a') {
+      await handleStickerAudio(sock, m, from, msg)
+    } else if (cmd === 'sj') {
+      await handleStickerJpeg(sock, m, from, msg)
+    } else if (cmd === 'toaudio') {
+      await handleToAudio(sock, m, from, msg)
+    } else if (cmd === 'tt') {
+      await handleTikTok(sock, m, from, text, false)
+    } else if (cmd === 'ttaudio') {
+      await handleTikTok(sock, m, from, text, true)
+    } else if (cmd === 'x' || cmd === 'twitter') {
+      await handleX(sock, m, from, text)
+    } else if (cmd === 'pin' || cmd === 'pinterest') {
+      await handlePinterest(sock, m, from, text)
+    } else if (cmd === 'menu') {
+      await sock.sendMessage(from, { text: MENU_TEXT }, { quoted: m })
+    }
+  })
+}
+
+start()
