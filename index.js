@@ -22,8 +22,8 @@ const execFileP = promisify(execFile)
 
 const PHONE = '62' // ganti dengan nomor WhatsApp format 62xxx tanpa +
 const PREFIXES = ['.', '!']
-const PACK_NAME =
-const PACK_AUTHOR =
+const PACK_NAME = '‎ '
+const PACK_AUTHOR = '‎ '
 // Batas stiker video / audio stiker. Angka dari laporan beta WhatsApp:
 // audio stiker maks 10 detik, ukuran stiker animasi maks ~1 MB. Ubah di sini kalau WhatsApp ganti batasnya.
 const MAX_VIDEO_SEC = 10
