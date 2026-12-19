@@ -748,7 +748,7 @@ async function handleSa(sock, m, from, msg) {
   const isSticker = !!target?.stickerMessage
   const isVisual = isImage || isSticker
   if (!mediaMsg || (!isAudio && !isVisual)) {
-    return reply('Cara pakai .sa:\\n1. Reply audio/VN dengan .sa untuk menyimpan audio\\n2. Reply gambar/stiker biasa dengan .sa untuk membuat stiker bersuara\\nPastikan media bukan pesan sekali lihat.')
+    return reply('Cara pakai .sa:\n1. Reply audio/VN dengan .sa untuk menyimpan audio\n2. Reply gambar/stiker biasa dengan .sa untuk membuat stiker bersuara\nPastikan media bukan pesan sekali lihat.')
   }
 
   const audioFiles = savedAudioFiles(m)
@@ -768,7 +768,7 @@ async function handleSa(sock, m, from, msg) {
       fs.copyFileSync(tmpAudio, savedFile)
       const d = await mediaDuration(savedFile)
       const count = savedAudioFiles(m).length
-      return reply('✅ Audio tersimpan sebagai Audio ' + count + ' (' + d.toFixed(1) + ' detik).\\nKetik .la untuk daftar, lalu .rn nomor Nama untuk mengganti namanya.')
+      return reply('✅ Audio tersimpan sebagai Audio ' + count + ' (' + d.toFixed(1) + ' detik).\nKetik .la untuk daftar, lalu .rn nomor Nama untuk mengganti namanya.')
     }
 
     await reply('⏳ Bikin stiker bersuara...')
@@ -780,8 +780,8 @@ async function handleSa(sock, m, from, msg) {
     await sendSoundSticker(sock, from, m, finalBuf, saved, sec, false)
   } catch (err) {
     console.error('.sa gagal:', err)
-    const detail = String(err?.message || err).replace(/\\s+/g, ' ').slice(0, 350)
-    await reply((isAudio ? '❌ Gagal menyimpan audio' : '❌ Gagal bikin stiker bersuara') + '\\nPenyebab: ' + detail)
+    const detail = String(err?.message || err).replace(/\s+/g, ' ').slice(0, 350)
+    await reply((isAudio ? '❌ Gagal menyimpan audio' : '❌ Gagal bikin stiker bersuara') + '\nPenyebab: ' + detail)
   } finally {
     cleanup([inputPath, webpPath, tmpAudio])
   }
