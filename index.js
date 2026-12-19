@@ -607,6 +607,11 @@ function savedAudioDir(m) {
   const safe = String(who).replace(/[^\w.-]/g, '_')
   const dir = path.join(AUDIO_DIR, safe)
   fs.mkdirSync(dir, { recursive: true })
+  // Migrasikan file satu-slot versi lama agar audio yang sudah tersimpan tetap bisa dipakai.
+  const legacy = path.join(AUDIO_DIR, safe + '.ogg')
+  if (fs.existsSync(legacy) && !fs.readdirSync(dir).some((f) => f.endsWith('.ogg'))) {
+    fs.renameSync(legacy, path.join(dir, 'audio-legacy-' + Date.now() + '.ogg'))
+  }
   return dir
 }
 
