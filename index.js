@@ -710,6 +710,16 @@ async function mediaDuration(file) {
   }
 }
 
+async function downloadContentBuffer(content, type) {
+  if (!content) throw new Error('Data media tidak ditemukan di pesan.')
+  const stream = await downloadContentFromMessage(content, type)
+  const chunks = []
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk))
+  const buffer = Buffer.concat(chunks)
+  if (!buffer.length) throw new Error('Media kosong setelah diunduh.')
+  return buffer
+}
+
 function unwrapMessageContent(message) {
   let current = message
   for (let i = 0; i < 8 && current; i++) {
@@ -758,8 +768,24 @@ async function handleSa(sock, m, from, msg) {
 
   let inputPath, webpPath, tmpAudio
   try {
-    const buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage })
-    if (!buffer?.length) throw new Error('Media kosong atau tidak bisa diunduh dari pesan kutipan.')
+    const mediaContent = isAudio
+      ? (target.audioMessage || target.documentMessage)
+      : (target.imageMessage || target.stickerMessage)
+    const mediaType = isAudio
+      ? (target.audioMessage ? 'audio' : 'document')
+      : (isSticker ? 'sticker' : 'image')
+    let buffer
+    try {
+      buffer = await downloadContentBuffer(mediaContent, mediaType)
+    } catch (directErr) {
+      console.error('.sa direct download gagal:', directErr.message)
+      // Fallback untuk pesan media yang masih memiliki URL pada objek pesan lengkap.
+      if (!mediaMsg.key?.id || !mediaMsg.message) throw directErr
+      buffer = await downloadMediaMessage(mediaMsg, 'buffer', {}, {
+        reuploadRequest: sock.updateMediaMessage,
+      })
+    }
+    if (!buffer?.length) throw new Error('Media kosong atau URL media tidak tersedia pada pesan kutipan.')
 
     if (isAudio) {
       inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
@@ -813,9 +839,7 @@ async function handleStickerAudio(sock, m, from, msg) {
   try {
     await reply('⏳ Ambil audio stiker...')
     const audioMsg = proto.Message.AudioMessage.decode(raw)
-    const buffer = await downloadStickerAudio(sock, audioMsg, {
-      remoteJid: from, id: ctx.stanzaId, participant: ctx.participant, fromMe: false,
-    })
+    const buffer = await downloadContentBuffer(audioMsg, 'audio')
     inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
     fs.writeFileSync(inputPath, buffer)
     mp3Path = await videoToMp3(inputPath)
