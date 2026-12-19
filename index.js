@@ -574,6 +574,15 @@ async function extractAudio(inputPath, sec) {
   return out
 }
 
+// Konversi audio hasil ekstraksi stiker menjadi MP3 untuk dikirim.
+async function audioToMp3(inputPath) {
+  const out = path.join(TMP, crypto.randomUUID() + '.mp3')
+  await runFfmpeg([
+    '-i', inputPath, '-vn', '-codec:a', 'libmp3lame', '-q:a', '2', out,
+  ])
+  return out
+}
+
 async function sendSoundSticker(sock, from, m, webpBuf, audioPath, sec, animated = true) {
   patchEncodeForAudioSticker()
   const upload = sock.waUploadToServer
@@ -837,11 +846,11 @@ async function handleStickerAudio(sock, m, from, msg) {
     const buffer = await downloadContentBuffer(audioMsg, 'audio')
     inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
     fs.writeFileSync(inputPath, buffer)
-    mp3Path = await videoToMp3(inputPath)
+    mp3Path = await audioToMp3(inputPath)
     await sock.sendMessage(from, { audio: fs.readFileSync(mp3Path), mimetype: 'audio/mpeg' }, { quoted: m })
   } catch (err) {
     console.error('.a gagal:', err)
-    await reply('❌ Gagal ambil audio dari stiker')
+    await reply('❌ Gagal ambil audio dari stiker.\nPenyebab: ' + String(err?.message || err).replace(/\\s+/g, ' ').slice(0, 350))
   } finally {
     cleanup([inputPath, mp3Path])
   }
