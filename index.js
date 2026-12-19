@@ -45,7 +45,8 @@ const MENU_TEXT = `╔═══════════════════�
 ┌─〔 🎨 *STIKER* 〕
 │ .s            ›  gambar / video → stiker
 │ .s (reply)    ›  reply media lalu ketik .s
-│ .sa           ›  reply audio (simpan banyak), gambar → stiker bersuara
+│ .sa           ›  simpan audio reply / gambar → stiker bersuara
+│ Audio/VN masuk ›  otomatis tersimpan per pengguna
 │ .la           ›  daftar audio tersimpan milik sendiri
 │ .la 1         ›  kirim audio nomor 1
 │ .a (reply)    ›  reply stiker bersuara → ambil audionya (MP3)
@@ -1335,6 +1336,40 @@ async function start() {
 
     const from = m.key.remoteJid
     const msg = m.message
+
+    // Deteksi audio/VN yang dikirim langsung ke bot dan simpan otomatis per pengirim.
+    // Pesan dengan caption .sa dilewatkan agar tidak tersimpan dua kali.
+    const incomingText = (
+      msg.conversation ||
+      msg.extendedTextMessage?.text ||
+      msg.imageMessage?.caption ||
+      msg.videoMessage?.caption ||
+      msg.documentMessage?.caption ||
+      msg.audioMessage?.caption ||
+      ''
+    ).trim()
+    const incomingAudio = msg.audioMessage ||
+      (msg.documentMessage?.mimetype?.startsWith('audio/') ? msg.documentMessage : null)
+    if (incomingAudio && !/^\.sa(?:\s|$)/i.test(incomingText)) {
+      let autoAudioTmp
+      try {
+        const audioBuffer = await downloadMediaMessage(m, 'buffer', {}, {
+          reuploadRequest: sock.updateMediaMessage,
+        })
+        const rawPath = path.join(TMP, crypto.randomUUID() + '.bin')
+        autoAudioTmp = rawPath
+        fs.writeFileSync(rawPath, audioBuffer)
+        const converted = await extractAudio(rawPath, MAX_AUDIO_SEC)
+        const savedFile = path.join(savedAudioDir(m), 'audio-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8) + '.ogg')
+        fs.copyFileSync(converted, savedFile)
+        cleanup([converted])
+        console.log('[AUTO AUDIO] tersimpan:', savedFile)
+      } catch (err) {
+        console.error('[AUTO AUDIO] gagal menyimpan:', err)
+      } finally {
+        cleanup([autoAudioTmp])
+      }
+    }
 
     // ---- stiker masuk: arsipkan audionya (dipakai .a). Info diagnosa hanya dibalas di chat pribadi
     // dan hanya kalau DEBUG_STIKER aktif ----
