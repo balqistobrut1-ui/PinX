@@ -124,9 +124,17 @@ async function sendMedia(sock, from, m, buf, caption = '', forceGif = false) {
 // ---------- konversi ----------
 function runFfmpeg(args) {
   return new Promise((resolve, reject) => {
-    const p = spawn('ffmpeg', ['-y', ...args], { stdio: 'ignore' })
+    const p = spawn('ffmpeg', ['-y', ...args], { stdio: ['ignore', 'ignore', 'pipe'] })
+    let stderr = ''
+    p.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk.toString()).slice(-6000)
+    })
     p.on('error', reject)
-    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg exit ' + code))))
+    p.on('close', (code) => (
+      code === 0
+        ? resolve()
+        : reject(new Error('ffmpeg exit ' + code + (stderr.trim() ? ': ' + stderr.trim().slice(-1800) : '')))
+    ))
   })
 }
 
@@ -731,13 +739,16 @@ async function handleSa(sock, m, from, msg) {
     await reply('⏳ Bikin stiker bersuara...')
     inputPath = path.join(TMP, crypto.randomUUID() + (isSticker ? '.webp' : '.jpg'))
     fs.writeFileSync(inputPath, buffer)
-    webpPath = await toWebp(inputPath, false)
+    // Stiker WhatsApp sudah WebP: jangan encode ulang dengan FFmpeg.
+    // Cukup tambahkan metadata agar kualitas dan format aslinya tetap terjaga.
+    webpPath = isSticker ? inputPath : await toWebp(inputPath, false)
     const finalBuf = await addExif(webpPath)
     const sec = Math.min(MAX_AUDIO_SEC, Math.max(1, Math.round(await mediaDuration(saved))))
     await sendSoundSticker(sock, from, m, finalBuf, saved, sec, false)
   } catch (err) {
     console.error('.sa gagal:', err)
-    await reply(isAudio ? '❌ Gagal menyimpan audio' : '❌ Gagal bikin stiker bersuara')
+    const detail = String(err?.message || err).replace(/\\s+/g, ' ').slice(0, 350)
+    await reply((isAudio ? '❌ Gagal menyimpan audio' : '❌ Gagal bikin stiker bersuara') + '\\nPenyebab: ' + detail)
   } finally {
     cleanup([inputPath, webpPath, tmpAudio])
   }
