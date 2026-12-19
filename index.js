@@ -801,7 +801,8 @@ async function handleSa(sock, m, from, msg, text) {
 
   const isAudio = !!(target?.audioMessage || target?.documentMessage?.mimetype?.startsWith('audio/'))
   const isImage = !!target?.imageMessage
-  const isSticker = !!target?.stickerMessage
+  const cachedQuotedSticker = ctx?.stanzaId ? getCachedOutgoingSticker(ctx.stanzaId) : null
+  const isSticker = !!target?.stickerMessage || !!cachedQuotedSticker
   const isVisual = isImage || isSticker
   if (!mediaMsg || (!isAudio && !isVisual)) {
     return reply('Cara pakai .sa:\n1. Reply audio/VN dengan .sa untuk menyimpan audio\n2. Reply gambar/stiker biasa dengan .sa untuk membuat stiker bersuara\nPastikan media bukan pesan sekali lihat.')
@@ -940,7 +941,8 @@ async function handleStickerJpeg(sock, m, from, msg) {
       reuploadRequest: sock.updateMediaMessage,
     })
     if (!webp || !webp.length) throw new Error('media stiker kosong')
-    await sock.sendMessage(from, { sticker: webp }, { quoted: m })
+    const sentSticker = await sock.sendMessage(from, { sticker: webp }, { quoted: m })
+    cacheOutgoingSticker(sentSticker?.key?.id, webp)
   } catch (err) {
     console.error('.sj gagal:', err)
     await reply('❌ Gagal mengambil gambar stiker. Coba forward stiker itu ke bot, lalu reply dengan .sj.')
@@ -1076,7 +1078,8 @@ async function handleSticker(sock, m, from, msg) {
       }
     }
 
-    await sock.sendMessage(from, { sticker: finalBuf }, { quoted: m })
+    const sentSticker = await sock.sendMessage(from, { sticker: finalBuf }, { quoted: m })
+    cacheOutgoingSticker(sentSticker?.key?.id, finalBuf)
   } catch (err) {
     console.error('Gagal bikin stiker:', err)
     await sock.sendMessage(from, { text: '❌ Gagal bikin stiker' }, { quoted: m })
