@@ -1028,7 +1028,7 @@ async function handleSticker(sock, m, from, msg) {
     // kualitas dan fps. Durasi tidak pernah dikurangi: video lebih panjang dari batas WhatsApp
     // langsung diproses dari awal sampai batas itu, tanpa ditolak dan tanpa pesan apa pun.
     const ladder = isVideo
-      ? [[70, 15, 512], [50, 15, 512], [40, 12, 512], [30, 10, 512], [20, 10, 512],
+      ? [[70, 12, 512], [50, 12, 512], [40, 12, 512], [30, 10, 512], [20, 10, 512],
          [20, 8, 512], [15, 8, 512], [10, 8, 512], [15, 6, 512]]
       : [[70, 15, 512]]
     let lvIdx = 0
