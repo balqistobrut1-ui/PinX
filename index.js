@@ -156,7 +156,9 @@ async function toWebp(inputPath, isVideo, quality = 70, fps = 15, sec = 0, size 
   const vf =
     `scale=${size}:${size}:force_original_aspect_ratio=decrease,` +
     `format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fps}`
-  const args = [...(start > 0 ? ['-ss', String(start)] : []), '-i', inputPath, '-vf', vf, '-c:v', 'libwebp', '-lossless', '0',
+  // Video wajib memakai encoder animasi; libwebp biasa hanya menghasilkan satu frame.
+  const encoder = isVideo ? 'libwebp_anim' : 'libwebp'
+  const args = [...(start > 0 ? ['-ss', String(start)] : []), '-i', inputPath, '-vf', vf, '-c:v', encoder, '-lossless', '0',
     '-q:v', String(quality), '-compression_level', String(level), '-loop', '0', '-an']
   if (isVideo && sec > 0) args.push('-t', String(sec))
   else args.push('-frames:v', '1')
@@ -948,6 +950,22 @@ async function handleStickerJpeg(sock, m, from, msg) {
   }
 }
 
+// Kirim WebP video sebagai StickerMessage animasi, bukan stiker statis.
+async function sendAnimatedSticker(sock, from, m, webpBuf) {
+  const media = await prepareWAMessageMedia({ sticker: webpBuf }, { upload: sock.waUploadToServer })
+  const stickerMsg = media.stickerMessage
+  stickerMsg.isAnimated = true
+  stickerMsg.contextInfo = {
+    stanzaId: m.key.id,
+    participant: m.key.participant || m.key.remoteJid,
+    quotedMessage: m.message,
+  }
+  const messageId = (generateMessageIDV2 || generateMessageID)(sock.user?.id)
+  await sock.relayMessage(from, { stickerMessage: stickerMsg }, { messageId })
+  cacheOutgoingSticker(messageId, webpBuf)
+  return { key: { id: messageId } }
+}
+
 // ---------- stiker ----------
 async function handleSticker(sock, m, from, msg) {
   const quoted = msg.extendedTextMessage?.contextInfo?.quotedMessage
@@ -1077,8 +1095,12 @@ async function handleSticker(sock, m, from, msg) {
       }
     }
 
-    const sentSticker = await sock.sendMessage(from, { sticker: finalBuf }, { quoted: m })
-    cacheOutgoingSticker(sentSticker?.key?.id, finalBuf)
+    if (isVideo) {
+      await sendAnimatedSticker(sock, from, m, finalBuf)
+    } else {
+      const sentSticker = await sock.sendMessage(from, { sticker: finalBuf }, { quoted: m })
+      cacheOutgoingSticker(sentSticker?.key?.id, finalBuf)
+    }
   } catch (err) {
     console.error('Gagal bikin stiker:', err)
     await sock.sendMessage(from, { text: '❌ Gagal bikin stiker' }, { quoted: m })
