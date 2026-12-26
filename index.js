@@ -22,9 +22,7 @@ const execFileP = promisify(execFile)
 
 const PHONE = '62' // ganti dengan nomor WhatsApp format 62xxx tanpa +
 const PREFIXES = ['.', '!']
-// Batas stiker video / audio stiker. Angka dari laporan beta WhatsApp:
-// audio stiker maks 10 detik, ukuran stiker animasi maks ~1 MB. Ubah di sini kalau WhatsApp ganti batasnya.
-const MAX_VIDEO_SEC = 10
+// Durasi media tidak dipotong oleh bot; batas akhir mengikuti WhatsApp.
 const MAX_STICKER_BYTES = 1_000_000
 // true = bot membalas info diagnosa tiap ada stiker masuk di chat pribadi (matikan kalau sudah tidak perlu)
 const DEBUG_STIKER = true
@@ -152,7 +150,7 @@ async function gifToMp4(buf) {
   }
 }
 
-async function toWebp(inputPath, isVideo, quality = 70, fps = 15, sec = MAX_VIDEO_SEC, size = 512, level = 4, start = 0) {
+async function toWebp(inputPath, isVideo, quality = 70, fps = 15, sec = 0, size = 512, level = 4, start = 0) {
   const output = path.join(TMP, crypto.randomUUID() + '.webp')
   // isi gambar boleh lebih kecil dari 512 (sisanya transparan), kanvas tetap 512x512
   const vf =
@@ -160,7 +158,7 @@ async function toWebp(inputPath, isVideo, quality = 70, fps = 15, sec = MAX_VIDE
     `format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fps}`
   const args = [...(start > 0 ? ['-ss', String(start)] : []), '-i', inputPath, '-vf', vf, '-c:v', 'libwebp', '-lossless', '0',
     '-q:v', String(quality), '-compression_level', String(level), '-loop', '0', '-an']
-  if (isVideo) args.push('-t', String(sec))
+  if (isVideo && sec > 0) args.push('-t', String(sec))
   else args.push('-frames:v', '1')
   args.push(output)
   await runFfmpeg(args)
@@ -608,9 +606,12 @@ async function videoMaxSide(file) {
 }
 
 // ambil audio dari video -> OGG Opus (opsi ffmpeg ini wajib, kalau tidak audionya tidak bisa diputar)
-async function extractAudio(inputPath, sec) {
+async function extractAudio(inputPath, sec = 0) {
   const out = path.join(TMP, crypto.randomUUID() + '.mp3')
-  await runFfmpeg(['-i', inputPath, '-vn', '-t', String(sec), '-map', '0:a:0', '-c:a', 'libmp3lame', '-q:a', '2', out])
+  const args = ['-i', inputPath, '-vn']
+  if (sec > 0) args.push('-t', String(sec))
+  args.push('-map', '0:a:0', '-c:a', 'libmp3lame', '-q:a', '2', out)
+  await runFfmpeg(args)
   return out
 }
 
@@ -655,8 +656,6 @@ async function sendSoundSticker(sock, from, m, webpBuf, audioPath, sec, animated
 // ---------- .sa: simpan audio, lalu gambar + audio -> stiker bersuara ----------
 const AUDIO_DIR = path.join(__dirname, 'saved_audio')
 fs.mkdirSync(AUDIO_DIR, { recursive: true })
-const MAX_AUDIO_SEC = 10
-
 // Arsip audio dipisah per pengguna (di grup memakai JID pengirim).
 function savedAudioDir(m) {
   const who = m.key.participant || m.key.remoteJid
@@ -844,7 +843,7 @@ async function handleSa(sock, m, from, msg, text) {
     if (isAudio) {
       inputPath = path.join(TMP, crypto.randomUUID() + '.bin')
       fs.writeFileSync(inputPath, buffer)
-      tmpAudio = await extractAudio(inputPath, MAX_AUDIO_SEC)
+      tmpAudio = await extractAudio(inputPath)
       const savedFile = path.join(savedAudioDir(m), 'audio-' + Date.now() + '-' + crypto.randomUUID().slice(0, 8) + '.mp3')
       fs.copyFileSync(tmpAudio, savedFile)
       const d = await mediaDuration(savedFile)
@@ -857,7 +856,7 @@ async function handleSa(sock, m, from, msg, text) {
     fs.writeFileSync(inputPath, buffer)
     webpPath = isSticker ? inputPath : await toWebp(inputPath, false)
     const finalBuf = await addExif(webpPath)
-    const sec = Math.min(MAX_AUDIO_SEC, Math.max(1, Math.round(await mediaDuration(saved))))
+    const sec = Math.max(1, Math.ceil(await mediaDuration(saved)))
     await sendSoundSticker(sock, from, m, finalBuf, saved, sec, false)
   } catch (err) {
     console.error('.sa gagal:', err)
@@ -985,8 +984,8 @@ async function handleSticker(sock, m, from, msg) {
     inputPath = path.join(TMP, crypto.randomUUID() + '.' + ext)
     fs.writeFileSync(inputPath, buffer)
 
-    // durasi: pakai durasi asli video, dibatasi MAX_VIDEO_SEC
-    let sec = isVideo ? Math.max(1, Math.min(Math.round(target.videoMessage.seconds || MAX_VIDEO_SEC), MAX_VIDEO_SEC)) : 0
+    // Gunakan durasi penuh sumber. Bot tidak memasang batas 10 detik.
+    let sec = isVideo ? Math.max(1, Math.ceil((await mediaDuration(inputPath)) || Number(target.videoMessage.seconds) || 1)) : 0
 
     // Video besar (mis. 1080p) dikecilkan sekali di awal, supaya estimasi dan encode berikutnya
     // tidak perlu membaca ulang video besar berkali-kali. Audio tetap diambil dari video asli.
@@ -995,7 +994,7 @@ async function handleSticker(sock, m, from, msg) {
       try {
         smallPath = path.join(TMP, crypto.randomUUID() + '.mp4')
         await runFfmpeg([
-          '-i', inputPath, '-t', String(sec), '-an',
+          '-i', inputPath, '-an',
           '-vf', 'scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15',
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-pix_fmt', 'yuv420p', smallPath,
         ])
@@ -1041,7 +1040,7 @@ async function handleSticker(sock, m, from, msg) {
     }
     let [q, fps, size] = ladder[lvIdx]
 
-    webpPath = await toWebp(webpSrc, isVideo, q, fps, sec, size)
+    webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
     let finalBuf = await addExif(webpPath)
 
     // jaring pengaman 1: estimasi meleset -> turunkan kualitas satu tingkat (durasi tetap)
@@ -1049,7 +1048,7 @@ async function handleSticker(sock, m, from, msg) {
       lvIdx++
       ;[q, fps, size] = ladder[lvIdx]
       cleanup([webpPath])
-      webpPath = await toWebp(webpSrc, isVideo, q, fps, sec, size)
+      webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
       finalBuf = await addExif(webpPath)
     }
 
@@ -1058,7 +1057,7 @@ async function handleSticker(sock, m, from, msg) {
     if (isVideo && finalBuf.length > MAX_STICKER_BYTES) {
       cleanup([webpPath])
       ;[q, fps, size] = [10, 6, 400]
-      webpPath = await toWebp(webpSrc, isVideo, q, fps, sec, size)
+      webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
       finalBuf = await addExif(webpPath)
     }
     if (finalBuf.length > MAX_STICKER_BYTES) {
@@ -1069,7 +1068,7 @@ async function handleSticker(sock, m, from, msg) {
     // video bersuara -> kirim sebagai stiker bersuara; kalau gagal, jatuh ke stiker biasa
     if (isVideo && (await hasAudioStream(inputPath))) {
       try {
-        audioPath = await extractAudio(inputPath, sec)
+        audioPath = await extractAudio(inputPath)
         await sendSoundSticker(sock, from, m, finalBuf, audioPath, sec)
         return
       } catch (err) {
