@@ -857,7 +857,7 @@ async function handleSa(sock, m, from, msg, text) {
     inputPath = path.join(TMP, crypto.randomUUID() + (isSticker ? '.webp' : '.jpg'))
     fs.writeFileSync(inputPath, buffer)
     webpPath = isSticker ? inputPath : await toWebp(inputPath, false)
-    const finalBuf = await addExif(webpPath)
+    const finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
     const sec = Math.max(1, Math.ceil(await mediaDuration(saved)))
     await sendSoundSticker(sock, from, m, finalBuf, saved, sec, false)
   } catch (err) {
@@ -1059,7 +1059,7 @@ async function handleSticker(sock, m, from, msg) {
     let [q, fps, size] = ladder[lvIdx]
 
     webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
-    let finalBuf = await addExif(webpPath)
+    let finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
 
     // jaring pengaman 1: estimasi meleset -> turunkan kualitas satu tingkat (durasi tetap)
     while (isVideo && finalBuf.length > MAX_STICKER_BYTES && lvIdx < ladder.length - 1) {
@@ -1067,7 +1067,7 @@ async function handleSticker(sock, m, from, msg) {
       ;[q, fps, size] = ladder[lvIdx]
       cleanup([webpPath])
       webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
-      finalBuf = await addExif(webpPath)
+      finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
     }
 
     // jaring pengaman 2: usaha terakhir (isi gambar & fps dikecilkan). Kalau tetap besar, stiker
@@ -1076,7 +1076,7 @@ async function handleSticker(sock, m, from, msg) {
       cleanup([webpPath])
       ;[q, fps, size] = [10, 6, 400]
       webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
-      finalBuf = await addExif(webpPath)
+      finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
     }
     if (finalBuf.length > MAX_STICKER_BYTES) {
       console.warn(`[STIKER] masih ${finalBuf.length}B (di atas batas ${MAX_STICKER_BYTES}B), tetap dikirim`)
