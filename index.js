@@ -160,8 +160,11 @@ async function toWebp(inputPath, isVideo, quality = 70, fps = 15, sec = 0, size 
   const encoder = isVideo ? 'libwebp_anim' : 'libwebp'
   const args = [...(start > 0 ? ['-ss', String(start)] : []), '-i', inputPath, '-vf', vf, '-c:v', encoder, '-lossless', '0',
     '-q:v', String(quality), '-compression_level', String(level), '-loop', '0', '-an']
-  if (isVideo && sec > 0) args.push('-t', String(sec))
-  else args.push('-frames:v', '1')
+  if (isVideo) {
+    if (sec > 0) args.push('-t', String(sec))
+  } else {
+    args.push('-frames:v', '1')
+  }
   args.push(output)
   await runFfmpeg(args)
   return output
