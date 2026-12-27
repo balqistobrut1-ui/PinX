@@ -1010,7 +1010,7 @@ async function handleSticker(sock, m, from, msg) {
         smallPath = path.join(TMP, crypto.randomUUID() + '.mp4')
         await runFfmpeg([
           '-i', inputPath, '-an',
-          '-vf', 'scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=15',
+          '-vf', 'scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=30',
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '12', '-pix_fmt', 'yuv420p', smallPath,
         ])
         webpSrc = smallPath
@@ -1024,12 +1024,11 @@ async function handleSticker(sock, m, from, msg) {
     // video yang makin berat di akhir. Isi gambar selalu penuh 512 px; yang diturunkan duluan adalah
     // kualitas dan fps. Durasi tidak pernah dikurangi: video lebih panjang dari batas WhatsApp
     // langsung diproses dari awal sampai batas itu, tanpa ditolak dan tanpa pesan apa pun.
-    // FPS video selalu 30; ukuran file dikendalikan lewat kualitas dan resolusi.
+    // Output 30 FPS agar animasi lebih halus; fps filter menyesuaikan timing video, bukan memperlambatnya.
+    // Ukuran file ditekan lewat kualitas, bukan dengan mengurangi frame rate.
     const ladder = isVideo
-      // Animasi WhatsApp stabil di 15 FPS; resolusi visual tidak dikecilkan agar objek
-      // tidak tampak mungil di dalam kanvas 512x512. Turunkan kualitas saja saat perlu.
-      ? [[70, 15, 512], [55, 15, 512], [40, 15, 512], [30, 15, 512],
-         [20, 15, 512], [10, 15, 512], [5, 15, 512]]
+      ? [[70, 30, 512], [55, 30, 512], [40, 30, 512], [30, 30, 512],
+         [20, 30, 512], [10, 30, 512], [5, 30, 512]]
       : [[70, 15, 512]]
     let lvIdx = 0
     if (isVideo) {
@@ -1074,7 +1073,7 @@ async function handleSticker(sock, m, from, msg) {
     // tetap dikirim apa adanya, durasi tidak dipotong dan tidak gagal gara-gara ukuran.
     if (isVideo && finalBuf.length > MAX_STICKER_BYTES) {
       cleanup([webpPath])
-      ;[q, fps, size] = [5, 15, 512]
+      ;[q, fps, size] = [5, 30, 512]
       webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
       finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
     }
