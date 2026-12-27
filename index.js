@@ -155,7 +155,7 @@ async function toWebp(inputPath, isVideo, quality = 70, fps = 15, sec = 0, size 
   // isi gambar boleh lebih kecil dari 512 (sisanya transparan), kanvas tetap 512x512
   const vf =
     `scale=${size}:${size}:force_original_aspect_ratio=decrease,` +
-    `format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fps}`
+    `format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=${fps}:start_time=0,setpts=N/(${fps}*TB)`
   // Video wajib memakai encoder animasi; libwebp biasa hanya menghasilkan satu frame.
   const encoder = isVideo ? 'libwebp_anim' : 'libwebp'
   const args = [...(start > 0 ? ['-ss', String(start)] : []), '-i', inputPath, '-vf', vf, '-c:v', encoder, '-lossless', '0',
