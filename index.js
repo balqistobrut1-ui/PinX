@@ -1020,47 +1020,17 @@ async function handleSticker(sock, m, from, msg) {
       }
     }
 
-    // Pilih setelan lewat estimasi dari 3 potongan pendek (awal, tengah, akhir), supaya adil untuk
-    // video yang makin berat di akhir. Isi gambar selalu penuh 512 px; yang diturunkan duluan adalah
-    // kualitas dan fps. Durasi tidak pernah dikurangi: video lebih panjang dari batas WhatsApp
-    // langsung diproses dari awal sampai batas itu, tanpa ditolak dan tanpa pesan apa pun.
-    // Output 30 FPS agar animasi lebih halus; fps filter menyesuaikan timing video, bukan memperlambatnya.
-    // Ukuran file ditekan lewat kualitas, bukan dengan mengurangi frame rate.
+    // FPS normal 15; jangan turunkan di bawah 12. Encode sekali dulu agar proses lebih cepat.
+    // Jika file melewati batas, ulang dengan kualitas lebih rendah, FPS tetap.
     const ladder = isVideo
-      ? [[70, 30, 512], [55, 30, 512], [40, 30, 512], [30, 30, 512],
-         [20, 30, 512], [10, 30, 512], [5, 30, 512]]
+      ? [[55, 15, 512], [30, 15, 512], [15, 15, 512], [5, 12, 512]]
       : [[70, 15, 512]]
     let lvIdx = 0
-    if (isVideo) {
-      const c = Math.min(0.8, sec / 3)
-      const starts = [0, Math.max(0, (sec - c) / 2), Math.max(0, sec - c)]
-      const estimate = async (lv) => {
-        let total = 0
-        for (const st of starts) {
-          const p = await toWebp(webpSrc, true, lv[0], lv[1], c, lv[2], 2, st)
-          total += fs.statSync(p).size
-          cleanup([p])
-        }
-        return (total / (c * starts.length)) * sec
-      }
-      // binary search: setelan berkualitas tertinggi yang estimasinya muat
-      let lo = 0
-      let hi = ladder.length - 1
-      let found = -1
-      while (lo <= hi) {
-        const mid = (lo + hi) >> 1
-        const est = await estimate(ladder[mid])
-        if (est <= MAX_STICKER_BYTES * 0.9) { found = mid; hi = mid - 1 } else { lo = mid + 1 }
-      }
-      // kalau semua setelan masih kebesaran, pakai yang terendah (durasi tetap utuh)
-      lvIdx = found >= 0 ? found : ladder.length - 1
-    }
     let [q, fps, size] = ladder[lvIdx]
 
     webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
     let finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
 
-    // jaring pengaman 1: estimasi meleset -> turunkan kualitas satu tingkat (durasi tetap)
     while (isVideo && finalBuf.length > MAX_STICKER_BYTES && lvIdx < ladder.length - 1) {
       lvIdx++
       ;[q, fps, size] = ladder[lvIdx]
@@ -1068,19 +1038,6 @@ async function handleSticker(sock, m, from, msg) {
       webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
       finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
     }
-
-    // jaring pengaman 2: usaha terakhir (isi gambar & fps dikecilkan). Kalau tetap besar, stiker
-    // tetap dikirim apa adanya, durasi tidak dipotong dan tidak gagal gara-gara ukuran.
-    if (isVideo && finalBuf.length > MAX_STICKER_BYTES) {
-      cleanup([webpPath])
-      ;[q, fps, size] = [5, 30, 512]
-      webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
-      finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
-    }
-    if (finalBuf.length > MAX_STICKER_BYTES) {
-      console.warn(`[STIKER] masih ${finalBuf.length}B (di atas batas ${MAX_STICKER_BYTES}B), tetap dikirim`)
-    }
-    if (isVideo) console.log(`[STIKER] durasi=${sec}s q=${q} fps=${fps} ukuran=${finalBuf.length}B`)
 
     // video bersuara -> kirim sebagai stiker bersuara; kalau gagal, jatuh ke stiker biasa
     if (isVideo && (await hasAudioStream(inputPath))) {
