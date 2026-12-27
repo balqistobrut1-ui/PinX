@@ -953,20 +953,14 @@ async function handleStickerJpeg(sock, m, from, msg) {
   }
 }
 
-// Kirim WebP video sebagai StickerMessage animasi, bukan stiker statis.
+// Kirim lewat sendMessage Baileys agar upload dan flag animasi ditangani native.
 async function sendAnimatedSticker(sock, from, m, webpBuf) {
-  const media = await prepareWAMessageMedia({ sticker: webpBuf }, { upload: sock.waUploadToServer })
-  const stickerMsg = media.stickerMessage
-  stickerMsg.isAnimated = true
-  stickerMsg.contextInfo = {
-    stanzaId: m.key.id,
-    participant: m.key.participant || m.key.remoteJid,
-    quotedMessage: m.message,
-  }
-  const messageId = (generateMessageIDV2 || generateMessageID)(sock.user?.id)
-  await sock.relayMessage(from, { stickerMessage: stickerMsg }, { messageId })
-  cacheOutgoingSticker(messageId, webpBuf)
-  return { key: { id: messageId } }
+  const sent = await sock.sendMessage(from, {
+    sticker: webpBuf,
+    isAnimated: true,
+  }, { quoted: m })
+  cacheOutgoingSticker(sent?.key?.id, webpBuf)
+  return sent
 }
 
 // ---------- stiker ----------
@@ -1032,8 +1026,10 @@ async function handleSticker(sock, m, from, msg) {
     // langsung diproses dari awal sampai batas itu, tanpa ditolak dan tanpa pesan apa pun.
     // FPS video selalu 30; ukuran file dikendalikan lewat kualitas dan resolusi.
     const ladder = isVideo
-      ? [[70, 30, 512], [50, 30, 512], [40, 30, 512], [30, 30, 512], [20, 30, 512],
-         [20, 30, 480], [15, 30, 448], [10, 30, 400], [10, 30, 360]]
+      // Animasi WhatsApp stabil di 15 FPS; resolusi visual tidak dikecilkan agar objek
+      // tidak tampak mungil di dalam kanvas 512x512. Turunkan kualitas saja saat perlu.
+      ? [[70, 15, 512], [55, 15, 512], [40, 15, 512], [30, 15, 512],
+         [20, 15, 512], [10, 15, 512], [5, 15, 512]]
       : [[70, 15, 512]]
     let lvIdx = 0
     if (isVideo) {
@@ -1078,7 +1074,7 @@ async function handleSticker(sock, m, from, msg) {
     // tetap dikirim apa adanya, durasi tidak dipotong dan tidak gagal gara-gara ukuran.
     if (isVideo && finalBuf.length > MAX_STICKER_BYTES) {
       cleanup([webpPath])
-      ;[q, fps, size] = [10, 30, 360]
+      ;[q, fps, size] = [5, 15, 512]
       webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
       finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
     }
