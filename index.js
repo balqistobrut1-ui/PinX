@@ -1030,9 +1030,10 @@ async function handleSticker(sock, m, from, msg) {
     // video yang makin berat di akhir. Isi gambar selalu penuh 512 px; yang diturunkan duluan adalah
     // kualitas dan fps. Durasi tidak pernah dikurangi: video lebih panjang dari batas WhatsApp
     // langsung diproses dari awal sampai batas itu, tanpa ditolak dan tanpa pesan apa pun.
+    // FPS video selalu 30; ukuran file dikendalikan lewat kualitas dan resolusi.
     const ladder = isVideo
-      ? [[70, 12, 512], [50, 12, 512], [40, 12, 512], [30, 10, 512], [20, 10, 512],
-         [20, 8, 512], [15, 8, 512], [10, 8, 512], [15, 6, 512]]
+      ? [[70, 30, 512], [50, 30, 512], [40, 30, 512], [30, 30, 512], [20, 30, 512],
+         [20, 30, 480], [15, 30, 448], [10, 30, 400], [10, 30, 360]]
       : [[70, 15, 512]]
     let lvIdx = 0
     if (isVideo) {
@@ -1077,7 +1078,7 @@ async function handleSticker(sock, m, from, msg) {
     // tetap dikirim apa adanya, durasi tidak dipotong dan tidak gagal gara-gara ukuran.
     if (isVideo && finalBuf.length > MAX_STICKER_BYTES) {
       cleanup([webpPath])
-      ;[q, fps, size] = [10, 6, 400]
+      ;[q, fps, size] = [10, 30, 360]
       webpPath = await toWebp(webpSrc, isVideo, q, fps, 0, size)
       finalBuf = isVideo ? fs.readFileSync(webpPath) : await addExif(webpPath)
     }
