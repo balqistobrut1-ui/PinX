@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#10131b">
+  <title>ZENO AI</title>
+  <style>
+    :root{color-scheme:dark;font-family:Inter,system-ui,Arial,sans-serif;background:#0b0e14;color:#eef1f7}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 15% 0%,#1b2540 0,transparent 34%),#0b0e14}
+    .app{max-width:900px;margin:auto;min-height:100vh;display:flex;flex-direction:column;padding:20px}
+    header{display:flex;align-items:center;gap:12px;padding:12px 4px 20px;border-bottom:1px solid #252b38}
+    .logo{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,#6d8cff,#8b5cf6);display:grid;place-items:center;font-weight:900}
+    h1{font-size:19px;margin:0}header p{margin:3px 0 0;color:#9ba6ba;font-size:12px}
+    #chat{flex:1;display:flex;flex-direction:column;gap:14px;padding:22px 0;overflow-y:auto}
+    .msg{max-width:88%;padding:13px 15px;border-radius:16px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+    .bot{align-self:flex-start;background:#171d29;border:1px solid #293244}
+    .user{align-self:flex-end;background:#344b9a}
+    .welcome{color:#aeb8ca;text-align:center;margin:auto;max-width:460px;padding:30px 12px}
+    .welcome h2{color:#eef1f7;font-size:25px;margin-bottom:8px}
+    form{display:flex;gap:10px;padding:12px;background:#131925;border:1px solid #293244;border-radius:18px}
+    textarea{flex:1;resize:none;max-height:150px;min-height:46px;border:0;outline:0;background:transparent;color:#fff;font:inherit;padding:12px}
+    button{border:0;border-radius:13px;background:#718bff;color:white;font-weight:700;padding:0 19px;cursor:pointer}
+    button:disabled{opacity:.5;cursor:wait}.hint{text-align:center;color:#78849a;font-size:11px;padding:10px}
+    @media(max-width:600px){.app{padding:12px}.msg{max-width:94%}form{gap:6px}button{padding:0 14px}}
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header><div class="logo">Z</div><div><h1>ZENO AI</h1><p>Asisten Minecraft Bedrock</p></div></header>
+    <section id="chat" aria-live="polite">
+      <div class="welcome" id="welcome"><h2>Halo, gw ZENO.</h2>Tanyakan apa saja soal Minecraft Bedrock, addon, command, atau ide bangunan.</div>
+    </section>
+    <form id="form">
+      <textarea id="message" rows="1" placeholder="Tulis pesan ke ZENO..." autocomplete="off" required></textarea>
+      <button id="send" type="submit">Kirim</button>
+    </form>
+    <div class="hint">Aksi langsung di Minecraft memerlukan integrasi addon.</div>
+  </main>
+<script>
+const chat=document.querySelector("#chat"),form=document.querySelector("#form"),input=document.querySelector("#message"),send=document.querySelector("#send"),history=[];
+function addMessage(text,who){document.querySelector("#welcome")?.remove();const el=document.createElement("div");el.className="msg "+who;el.textContent=text;chat.appendChild(el);chat.scrollTop=chat.scrollHeight;return el;}
+form.addEventListener("submit",async event=>{event.preventDefault();const message=input.value.trim();if(!message||send.disabled)return;addMessage(message,"user");history.push({role:"user",text:message});input.value="";send.disabled=true;const waiting=addMessage("ZENO sedang berpikir...","bot");try{const response=await fetch("/api/chat",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({message,history:history.slice(0,-1)})});const data=await response.json();waiting.remove();if(!response.ok||!data.success)throw new Error(data.error||"Permintaan gagal.");addMessage(data.reply,"bot");history.push({role:"model",text:data.reply});if(history.length>24)history.splice(0,history.length-24);}catch(error){waiting.remove();addMessage("Error: "+error.message,"bot");}finally{send.disabled=false;input.focus();}});
+input.addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();form.requestSubmit();}});
+</script>
+</body>
+</html>
